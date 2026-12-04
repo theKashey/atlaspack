@@ -437,6 +437,18 @@ export const DEFAULT_FEATURE_FLAGS = {
    * @author mattcompiles <mjones4@atlassian.com>
    */
   fixExportStarNamespaceOverwrite: process.env.ATLASPACK_BUILD_ENV === 'test',
+
+  /**
+   * After minifying a scope-hoisted bundle, remove `parcelRequire` calls whose
+   * result is unused when the target asset has `sideEffects: false`, then
+   * remove the registrations of assets that are no longer required. Packaging
+   * (unused exports) and minification (folded branches) can leave such
+   * requires behind, keeping their whole subtree in the bundle.
+   *
+   * @author Anton Korzunov <akorzunov@atlassian.com>
+   * @since 2026-12-04
+   */
+  unusedRequireRemoval: false,
 };
 
 export type FeatureFlags = typeof DEFAULT_FEATURE_FLAGS;

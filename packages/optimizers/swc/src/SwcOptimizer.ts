@@ -1,10 +1,66 @@
 import nullthrows from 'nullthrows';
 import {transform} from '@swc/core';
 import {Optimizer} from '@atlaspack/plugin';
+import type {Asset, BundleGraph, NamedBundle} from '@atlaspack/types';
 import {blobToString, stripAnsi} from '@atlaspack/utils';
 import SourceMap from '@atlaspack/source-map';
 import ThrowableDiagnostic, {escapeMarkdown} from '@atlaspack/diagnostic';
+import {getFeatureFlag} from '@atlaspack/feature-flags';
+import {runUnusedRequiresOptimizerAsync} from '@atlaspack/rust';
 import path from 'path';
+
+/**
+ * Requires of `sideEffects: false` assets can be dropped when their result is
+ * unused. Registrations can be dropped for assets of this bundle that nothing
+ * outside the bundle can require.
+ */
+function getUnusedRequireCandidates(
+  bundle: NamedBundle,
+  bundleGraph: BundleGraph<NamedBundle>,
+): {sideEffectFreeModuleIds: Array<string>; removableModuleIds: Array<string>} {
+  let sideEffectFree = new Set<string>();
+  let removable: Array<string> = [];
+  let entries = new Set(bundle.getEntryAssets().map((asset) => asset.id));
+
+  // The packager only emits a by-id `parcelRequire` for an asset in another
+  // bundle when that bundle has a dependency on the asset but does not contain
+  // it. Bundles that contain the asset register their own copy, so being
+  // duplicated across bundles is not a reference.
+  let isRequiredFromOtherBundles = (asset: Asset) =>
+    bundleGraph
+      .getIncomingDependencies(asset)
+      .some((dependency) =>
+        bundleGraph
+          .getBundlesWithDependency(dependency)
+          .some((other) => other.id !== bundle.id && !other.hasAsset(asset)),
+      );
+
+  bundle.traverseAssets((asset) => {
+    let publicId = bundleGraph.getAssetPublicId(asset);
+    if (!asset.sideEffects) {
+      sideEffectFree.add(publicId);
+    }
+    if (!entries.has(asset.id) && !isRequiredFromOtherBundles(asset)) {
+      removable.push(publicId);
+    }
+    for (let dependency of bundleGraph.getDependencies(asset)) {
+      let resolved = bundleGraph.getResolvedAsset(dependency, bundle);
+      if (resolved && !resolved.sideEffects) {
+        sideEffectFree.add(bundleGraph.getAssetPublicId(resolved));
+      }
+    }
+  });
+
+  // Entries are required for their effect, which must never be dropped.
+  for (let entry of bundle.getEntryAssets()) {
+    sideEffectFree.delete(bundleGraph.getAssetPublicId(entry));
+  }
+
+  return {
+    sideEffectFreeModuleIds: [...sideEffectFree],
+    removableModuleIds: removable,
+  };
+}
 
 export default new Optimizer({
   async loadConfig({config, options}) {
@@ -19,6 +75,7 @@ export default new Optimizer({
     contents,
     map: originalMap,
     bundle,
+    bundleGraph,
     config: userConfig,
     options,
     getSourceMapReference,
@@ -116,6 +173,27 @@ export default new Optimizer({
       if (originalMap) {
         sourceMap.extends(originalMap);
       }
+    }
+
+    if (getFeatureFlag('unusedRequireRemoval') && bundle.env.shouldScopeHoist) {
+      let {sideEffectFreeModuleIds, removableModuleIds} =
+        getUnusedRequireCandidates(bundle, bundleGraph);
+      let removal = await runUnusedRequiresOptimizerAsync({
+        code: minifiedContents,
+        sourceMaps: !!bundle.env.sourceMap,
+        sideEffectFreeModuleIds,
+        removableModuleIds,
+      });
+      minifiedContents = removal.code;
+      if (removal.sourceMap != null && sourceMap != null) {
+        let removalMap = new SourceMap(options.projectRoot);
+        removalMap.addVLQMap(JSON.parse(removal.sourceMap));
+        removalMap.extends(sourceMap);
+        sourceMap = removalMap;
+      }
+    }
+
+    if (sourceMap) {
       let sourcemapReference = await getSourceMapReference(sourceMap);
       if (sourcemapReference) {
         minifiedContents += `\n//# sourceMappingURL=${sourcemapReference}\n`;

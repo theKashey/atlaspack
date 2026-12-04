@@ -933,6 +933,43 @@ mod tests {
   }
 
   #[tokio::test(flavor = "multi_thread")]
+  async fn removes_dependencies_behind_constant_calls() -> anyhow::Result<()> {
+    let target_asset = create_asset(
+      "index.js",
+      r#"
+        import { mount } from './client';
+        import { renderToString } from './server';
+
+        const canUseDOM = () => false;
+        export const render = () => (canUseDOM() ? mount() : renderToString());
+      "#,
+    );
+
+    let result = run_test(TestOptions {
+      asset: target_asset,
+      env: BTreeMap::from([
+        ("NATIVE_PREVALUATION".to_string(), "true".to_string()),
+        (
+          "NATIVE_UNUSED_BINDINGS_REMOVAL".to_string(),
+          "true".to_string(),
+        ),
+      ]),
+      ..Default::default()
+    })
+    .await?;
+
+    assert_eq!(
+      get_dependencies(&result),
+      vec![
+        "./server",
+        "@atlaspack/transformer-js/src/esmodule-helpers.js"
+      ]
+    );
+
+    Ok(())
+  }
+
+  #[tokio::test(flavor = "multi_thread")]
   async fn transforms_react_with_automatic_runtime_glob() -> anyhow::Result<()> {
     use atlaspack_test_fixtures::test_fixture;
 

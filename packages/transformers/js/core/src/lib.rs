@@ -2,6 +2,7 @@
 
 pub mod add_display_name;
 mod collect;
+mod constant_call_inliner;
 mod constant_module;
 mod dead_returns_remover;
 mod declare_const_collector;
@@ -46,6 +47,7 @@ use atlassian_swc_compiled_css_strip_runtime as strip_runtime;
 use collect::Collect;
 pub use collect::CollectImportedSymbol;
 use collect::CollectResult;
+use constant_call_inliner::ConstantCallInliner;
 use constant_module::ConstantModule;
 use dead_returns_remover::DeadReturnsRemover;
 pub use dependency_collector::DependencyDescriptor;
@@ -622,6 +624,10 @@ pub fn transform(
                   // Pre-evaluate static expressions at compile time
                   Optional::new(
                     visit_mut_pass(StaticPreEvaluator),
+                    config.enable_static_prevaluation
+                  ),
+                  Optional::new(
+                    visit_mut_pass(ConstantCallInliner::new()),
                     config.enable_static_prevaluation
                   ),
                   // Simplify expressions and remove dead branches so that we

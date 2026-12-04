@@ -354,6 +354,8 @@ const {
   Resolver,
   runInlineRequiresOptimizer,
   runInlineRequiresOptimizerAsync,
+  runUnusedRequiresOptimizer,
+  runUnusedRequiresOptimizerAsync,
   sampleNativeMemory,
   setAllEnvironments,
   SourceMap,
@@ -404,6 +406,8 @@ module.exports.resetMemoryTracking = resetMemoryTracking
 module.exports.Resolver = Resolver
 module.exports.runInlineRequiresOptimizer = runInlineRequiresOptimizer
 module.exports.runInlineRequiresOptimizerAsync = runInlineRequiresOptimizerAsync
+module.exports.runUnusedRequiresOptimizer = runUnusedRequiresOptimizer
+module.exports.runUnusedRequiresOptimizerAsync = runUnusedRequiresOptimizerAsync
 module.exports.sampleNativeMemory = sampleNativeMemory
 module.exports.setAllEnvironments = setAllEnvironments
 module.exports.SourceMap = SourceMap
