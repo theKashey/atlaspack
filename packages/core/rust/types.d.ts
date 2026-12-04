@@ -117,6 +117,27 @@ export declare function runInlineRequiresOptimizer(
 export declare function runInlineRequiresOptimizerAsync(
   input: InlineRequiresOptimizerInput,
 ): object;
+export interface UnusedRequiresOptimizerInput {
+  code: string;
+  sourceMaps: boolean;
+  /** Module ids whose `parcelRequire` call can be removed when its result is unused */
+  sideEffectFreeModuleIds: Array<string>;
+  /** Module ids whose registration can be removed once nothing in the bundle requires them */
+  removableModuleIds: Array<string>;
+}
+export interface UnusedRequiresOptimizerResult {
+  code: string;
+  sourceMap?: string;
+  removedRequires: number;
+  removedModules: number;
+}
+export declare function runUnusedRequiresOptimizer(
+  input: UnusedRequiresOptimizerInput,
+): UnusedRequiresOptimizerResult;
+/** Runs in the rayon thread pool */
+export declare function runUnusedRequiresOptimizerAsync(
+  input: UnusedRequiresOptimizerInput,
+): Promise<UnusedRequiresOptimizerResult>;
 export interface JsFileSystemOptions {
   canonicalize: (...args: any[]) => any;
   read: (...args: any[]) => any;

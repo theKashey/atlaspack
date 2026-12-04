@@ -1,1 +1,2 @@
 mod inline_requires_optimizer;
+mod unused_requires_optimizer;
