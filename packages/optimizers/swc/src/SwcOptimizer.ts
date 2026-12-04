@@ -1,7 +1,7 @@
 import nullthrows from 'nullthrows';
 import {transform} from '@swc/core';
 import {Optimizer} from '@atlaspack/plugin';
-import type {BundleGraph, NamedBundle} from '@atlaspack/types';
+import type {Asset, BundleGraph, NamedBundle} from '@atlaspack/types';
 import {blobToString, stripAnsi} from '@atlaspack/utils';
 import SourceMap from '@atlaspack/source-map';
 import ThrowableDiagnostic, {escapeMarkdown} from '@atlaspack/diagnostic';
@@ -21,15 +21,26 @@ function getUnusedRequireCandidates(
   let sideEffectFree = new Set<string>();
   let removable: Array<string> = [];
   let entries = new Set(bundle.getEntryAssets().map((asset) => asset.id));
-  let referenced = bundleGraph.getReferencedAssets(bundle);
-  let referencedIds = new Set([...referenced].map((asset) => asset.id));
+
+  // The packager only emits a by-id `parcelRequire` for an asset in another
+  // bundle when that bundle has a dependency on the asset but does not contain
+  // it. Bundles that contain the asset register their own copy, so being
+  // duplicated across bundles is not a reference.
+  let isRequiredFromOtherBundles = (asset: Asset) =>
+    bundleGraph
+      .getIncomingDependencies(asset)
+      .some((dependency) =>
+        bundleGraph
+          .getBundlesWithDependency(dependency)
+          .some((other) => other.id !== bundle.id && !other.hasAsset(asset)),
+      );
 
   bundle.traverseAssets((asset) => {
     let publicId = bundleGraph.getAssetPublicId(asset);
     if (!asset.sideEffects) {
       sideEffectFree.add(publicId);
     }
-    if (!entries.has(asset.id) && !referencedIds.has(asset.id)) {
+    if (!entries.has(asset.id) && !isRequiredFromOtherBundles(asset)) {
       removable.push(publicId);
     }
     for (let dependency of bundleGraph.getDependencies(asset)) {
