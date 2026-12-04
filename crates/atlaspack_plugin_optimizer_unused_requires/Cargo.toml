@@ -1,0 +1,19 @@
+[package]
+name = "atlaspack_plugin_optimizer_unused_requires"
+version = "0.1.0"
+edition = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+swc_core = { workspace = true, features = [
+    "common",
+    "ecma_ast",
+    "ecma_visit",
+] }
+
+[dev-dependencies]
+atlaspack_swc_runner = { path = "../atlaspack_swc_runner" }
+indoc = { workspace = true }
+pretty_assertions = { workspace = true }

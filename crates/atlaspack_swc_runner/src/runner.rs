@@ -1,13 +1,13 @@
 use std::string::FromUtf8Error;
-use swc_core::common::comments::SingleThreadedComments;
+use swc_core::common::comments::{Comments, SingleThreadedComments};
 use swc_core::common::input::StringInput;
 use swc_core::common::source_map::DefaultSourceMapGenConfig;
 use swc_core::common::sync::Lrc;
 use swc_core::common::util::take::Take;
 use swc_core::common::{FileName, GLOBALS, Globals, Mark, SourceMap};
-use swc_core::ecma::ast::{Module, ModuleItem, Program};
+use swc_core::ecma::ast::{EsVersion, Module, ModuleItem, Program};
 use swc_core::ecma::codegen::Config;
-use swc_core::ecma::codegen::text_writer::JsWriter;
+use swc_core::ecma::codegen::text_writer::{JsWriter, WriteJs, omit_trailing_semi};
 use swc_core::ecma::parser::Parser;
 use swc_core::ecma::parser::lexer::Lexer;
 use swc_core::ecma::transforms::base::resolver;
@@ -47,6 +47,30 @@ pub fn run_visit<V: VisitMut>(
     code,
     ..RunWithTransformationOptions::default()
   };
+  let RunWithTransformationOutput {
+    output_code,
+    transform_result: visitor,
+    source_map,
+  } = run_with_transformation(
+    options,
+    |run_test_context: RunContext, module: &mut Module| {
+      let mut visit = make_visit(run_test_context);
+      module.visit_mut_with(&mut visit);
+      visit
+    },
+  )?;
+  Ok(RunVisitResult {
+    output_code,
+    visitor,
+    source_map,
+  })
+}
+
+/// Same as `run_visit` but with custom parse and codegen options
+pub fn run_visit_with_options<V: VisitMut>(
+  options: RunWithTransformationOptions<'_>,
+  make_visit: impl FnOnce(RunContext) -> V,
+) -> Result<RunVisitResult<V>, RunWithTransformationError> {
   let RunWithTransformationOutput {
     output_code,
     transform_result: visitor,
@@ -146,6 +170,8 @@ pub struct RunWithTransformationOutput<R> {
 pub struct RunWithTransformationOptions<'a> {
   pub code: &'a str,
   pub syntax: Option<swc_ecma_parser::Syntax>,
+  /// Emit minified code, keeping the comments that are present in the input
+  pub minify: bool,
 }
 
 /// Parse code, run resolver over it, then run the `tranform` function with the parsed module
@@ -208,15 +234,28 @@ pub fn run_with_transformation<R>(
         &mut output_buffer,
         Some(&mut line_pos_buffer),
       );
+      let writer: Box<dyn WriteJs> = if options.minify {
+        Box::new(omit_trailing_semi(writer))
+      } else {
+        Box::new(writer)
+      };
 
+      let cfg = if options.minify {
+        Config::default()
+          .with_minify(true)
+          .with_target(EsVersion::latest())
+      } else {
+        Config::default()
+      };
       let mut emitter = swc_core::ecma::codegen::Emitter {
-        cfg: Config::default(),
+        cfg,
         cm: source_map.clone(),
-        comments: None,
+        comments: options.minify.then_some(&comments as &dyn Comments),
         wr: writer,
       };
 
       emitter.emit_module(&module)?;
+      drop(emitter);
 
       let output_code = String::from_utf8(output_buffer)?;
       let source_map =
@@ -275,5 +314,23 @@ mod tests {
       r#"console.log("replacement");
 "#
     );
+  }
+
+  #[test]
+  fn test_minify() {
+    struct Visitor;
+    impl VisitMut for Visitor {}
+
+    let code = "/*! license */\nfunction f(a) {\n  return a + 1;\n}\nf(1);\n";
+    let RunVisitResult { output_code, .. } = run_visit_with_options(
+      RunWithTransformationOptions {
+        code,
+        minify: true,
+        ..Default::default()
+      },
+      |_: RunContext| Visitor,
+    )
+    .unwrap();
+    assert_eq!(output_code, "/*! license */function f(a){return a+1}f(1);");
   }
 }
