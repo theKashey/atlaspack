@@ -3234,6 +3234,7 @@ describe('javascript', function () {
         bundle(fixture, {
           defaultTargetOptions: {
             shouldOptimize: true,
+            outputFormat: 'esmodule',
           },
         }),
       {
