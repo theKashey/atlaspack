@@ -7,6 +7,7 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use pathdiff::diff_paths;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::task::JoinSet;
 
 use crate::request_tracker::{
@@ -58,12 +59,15 @@ impl Request for AssetGraphRequest {
       ReusedAssetGraphResult::Reused(result) => Ok(result),
       ReusedAssetGraphResult::NeedsFullRebuild(changed_requests) => {
         tracing::info!("Incremental asset graph reuse not possible, building full asset graph");
-        AssetGraphBuilder::new(
+        let builder = AssetGraphBuilder::new(
           request_context,
           self.prev_asset_graph.clone(),
           changed_requests,
-        )
-        .build()
+        );
+        // The builder blocks on its result channel for the whole build. Running it on the blocking
+        // pool keeps every runtime worker available for resolution and transformation, and
+        // avoids a deadlock when the runtime has a single worker.
+        tokio::task::spawn_blocking(move || builder.build()).await?
       }
     }
   }
@@ -203,16 +207,16 @@ impl AssetGraphRequest {
 type NodeId = usize;
 
 pub(crate) struct AssetGraphBuilder {
-  request_id_to_dependency_id: HashMap<u64, NodeId>,
+  request_id_to_dependency_id: FxHashMap<u64, NodeId>,
   graph: AssetGraph,
-  visited: HashSet<u64>,
+  visited: FxHashSet<u64>,
   work_count: u32,
   completed_assets: usize,
   request_context: RunRequestContext,
   sender: RequestResultSender,
   receiver: RequestResultReceiver,
-  asset_request_to_asset_id: HashMap<u64, NodeId>,
-  waiting_asset_requests: HashMap<u64, HashSet<NodeId>>,
+  asset_request_to_asset_id: FxHashMap<u64, NodeId>,
+  waiting_asset_requests: FxHashMap<u64, HashSet<NodeId>>,
   entry_dependencies: Vec<(String, NodeId)>,
   changed_requests: HashSet<u64>,
   enable_symbol_tracker: bool,
@@ -233,16 +237,16 @@ impl AssetGraphBuilder {
       .bool_enabled("rustSymbolTracker");
 
     AssetGraphBuilder {
-      request_id_to_dependency_id: HashMap::new(),
+      request_id_to_dependency_id: FxHashMap::default(),
       graph: prev_asset_graph.map_or_else(AssetGraph::new, |prev| AssetGraph::from(&prev)),
-      visited: HashSet::new(),
+      visited: FxHashSet::default(),
       work_count: 0,
       completed_assets: 0,
       request_context,
       sender,
       receiver,
-      asset_request_to_asset_id: HashMap::new(),
-      waiting_asset_requests: HashMap::new(),
+      asset_request_to_asset_id: FxHashMap::default(),
+      waiting_asset_requests: FxHashMap::default(),
       entry_dependencies: Vec::new(),
       changed_requests,
       enable_symbol_tracker,
@@ -424,7 +428,7 @@ impl AssetGraphBuilder {
       self.work_count += 1;
       let _ = self
         .request_context
-        .queue_request(asset_request, self.sender.clone());
+        .queue_request_with_id(asset_request, id, self.sender.clone());
     } else if self.asset_request_to_asset_id.contains_key(&id) {
       // We also need to handle discovered assets here
       let previous_dependency_id = self
@@ -524,7 +528,7 @@ impl AssetGraphBuilder {
       self.graph.add_edge(&incoming_dependency_id, &asset_id);
 
       self.add_asset_dependencies(
-        &discovered_asset.dependencies,
+        &to_shared_dependencies(&discovered_asset.dependencies),
         discovered_assets,
         asset_id,
         &mut added_discovered_assets,
@@ -551,7 +555,8 @@ impl AssetGraphBuilder {
     );
 
     if self.enable_symbol_tracker {
-      self.track_and_propagate_symbols(&new_asset, dependencies);
+      let dependencies: Vec<Dependency> = dependencies.iter().map(|d| d.as_ref().clone()).collect();
+      self.track_and_propagate_symbols(&new_asset, &dependencies);
     } else {
       self.propagate_requested_symbols(asset_id, incoming_dependency_id);
     }
@@ -570,7 +575,7 @@ impl AssetGraphBuilder {
   #[allow(clippy::too_many_arguments)]
   fn add_asset_dependencies(
     &mut self,
-    dependencies: &Vec<Dependency>,
+    dependencies: &[Arc<Dependency>],
     discovered_assets: &Vec<AssetWithDependencies>,
     asset_id: NodeId,
     added_discovered_assets: &mut HashMap<String, NodeId>,
@@ -579,17 +584,19 @@ impl AssetGraphBuilder {
     cached: bool,
   ) {
     // Connect dependencies of the Asset
-    let mut unique_deps: IndexMap<String, Dependency> = IndexMap::new();
+    let mut unique_deps: IndexMap<&str, Arc<Dependency>> =
+      IndexMap::with_capacity(dependencies.len());
 
     for dependency in dependencies {
       unique_deps
-        .entry(dependency.id())
+        .entry(dependency.id.as_str())
         .and_modify(|d| {
           // This code is an incomplete version of mergeDependencies in packages/core/core/src/Dependency.js
           // Duplicate dependencies can occur when node globals are polyfilled
           // e.g. 'process'. I think ideally we wouldn't end up with two
           // dependencies post-transform but that needs further investigation to
           // resolve and understand...
+          let d = Arc::make_mut(d);
           d.meta.extend(dependency.meta.clone());
           if let Some(symbols) = d.symbols.as_mut() {
             if let Some(merge_symbols) = dependency.symbols.as_ref() {
@@ -599,7 +606,7 @@ impl AssetGraphBuilder {
             d.symbols = dependency.symbols.clone();
           }
         })
-        .or_insert(dependency.clone());
+        .or_insert_with(|| dependency.clone());
     }
 
     for (_id, dependency) in unique_deps.into_iter() {
@@ -654,7 +661,7 @@ impl AssetGraphBuilder {
           added_discovered_assets.insert(asset.id.clone(), asset_id);
 
           self.add_asset_dependencies(
-            dependencies,
+            &to_shared_dependencies(dependencies),
             discovered_assets,
             asset_id,
             added_discovered_assets,
@@ -755,13 +762,14 @@ impl AssetGraphBuilder {
       let request = PathRequest {
         dependency: Arc::new(dependency),
       };
+      let request_id = request.id();
       self
         .request_id_to_dependency_id
-        .insert(request.id(), dep_node);
+        .insert(request_id, dep_node);
       self.work_count += 1;
       let _ = self
         .request_context
-        .queue_request(request, self.sender.clone());
+        .queue_request_with_id(request, request_id, self.sender.clone());
     }
   }
 
@@ -771,7 +779,7 @@ impl AssetGraphBuilder {
   /// Once they do have symbols in use, this callback will re-trigger resolution/transformation
   /// for those files.
   fn on_undeferred(
-    request_id_to_dep_node_id: &mut HashMap<u64, NodeId>,
+    request_id_to_dep_node_id: &mut FxHashMap<u64, NodeId>,
     work_count: &mut u32,
     request_context: &mut RunRequestContext,
     sender: &RequestResultSender,
@@ -781,9 +789,10 @@ impl AssetGraphBuilder {
     let request = PathRequest {
       dependency: dependency.clone(),
     };
+    let request_id = request.id();
 
     if request_id_to_dep_node_id
-      .insert(request.id(), dependency_node_id)
+      .insert(request_id, dependency_node_id)
       .is_none()
     {
       tracing::debug!(
@@ -791,7 +800,7 @@ impl AssetGraphBuilder {
         dependency.specifier
       );
       *work_count += 1;
-      let _ = request_context.queue_request(request, sender.clone());
+      let _ = request_context.queue_request_with_id(request, request_id, sender.clone());
     }
   }
 }
@@ -801,9 +810,13 @@ impl AssetGraphBuilder {
 /// original asset directly otherwise they'll be left out of the graph entirely.
 ///
 /// CSS module JS export files are a good example of this.
+fn to_shared_dependencies(dependencies: &[Dependency]) -> Vec<Arc<Dependency>> {
+  dependencies.iter().cloned().map(Arc::new).collect()
+}
+
 fn get_direct_discovered_assets<'a>(
   discovered_assets: &'a [AssetWithDependencies],
-  dependencies: &'a [Dependency],
+  dependencies: &'a [Arc<Dependency>],
 ) -> Vec<&'a AssetWithDependencies> {
   // Find all the discovered_asset unique keys
   let discovered_asset_unique_keys: HashSet<String> = discovered_assets
@@ -811,7 +824,7 @@ fn get_direct_discovered_assets<'a>(
     .filter_map(|discovered_asset| discovered_asset.asset.unique_key.clone())
     .collect();
 
-  let all_dependencies = dependencies.iter().chain(
+  let all_dependencies = dependencies.iter().map(|d| d.as_ref()).chain(
     discovered_assets
       .iter()
       .flat_map(|discovered_asset| discovered_asset.dependencies.iter()),
@@ -838,6 +851,9 @@ fn get_direct_discovered_assets<'a>(
     })
     .collect()
 }
+
+#[cfg(test)]
+mod build_timing_tests;
 
 #[cfg(test)]
 mod incremental_tests;

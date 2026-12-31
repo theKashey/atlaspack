@@ -163,7 +163,7 @@ mod incremental_tests {
     let mock_asset_request_output = asset_request::AssetRequestOutput {
       asset: entry_asset.clone(),
       discovered_assets: vec![],
-      dependencies: vec![new_dependency], // New dependency added
+      dependencies: vec![Arc::new(new_dependency)], // New dependency added
     };
 
     let incremental_request = AssetGraphRequest {

@@ -28,7 +28,53 @@ describe('AssetGraphRequestRust -> getAssetGraph', function () {
       libraryDepNodeId,
     ]);
   });
+
+  it('should resolve environments from the environments table', () => {
+    const inline = getAssetGraph(getSerializedGraph()).assetGraph;
+    const serializedWithTable = withEnvironmentTable(getSerializedGraph());
+    const withTable = getAssetGraph(serializedWithTable).assetGraph;
+
+    assert.equal(serializedWithTable.environments.length, 2);
+    assert.equal(withTable.nodes.length, inline.nodes.length);
+
+    let envNodes = 0;
+    for (const node of inline.nodes) {
+      if (node?.type !== 'asset' && node?.type !== 'dependency') continue;
+
+      const tableNode = withTable.getNodeByContentKey(node.id);
+      assert.equal(tableNode?.type, node.type);
+      assert.deepEqual(tableNode?.value.env, node.value.env);
+      envNodes++;
+    }
+    assert.equal(envNodes, 6);
+  });
 });
+
+function withEnvironmentTable(
+  serializedGraph: ReturnType<typeof getSerializedGraph>,
+) {
+  const environments: Array<string> = [];
+  const toIndex = (env: unknown) => {
+    const json = JSON.stringify(env);
+    let index = environments.indexOf(json);
+    if (index === -1) {
+      index = environments.push(json) - 1;
+    }
+    return index;
+  };
+
+  const nodes = serializedGraph.nodes.map((json) => {
+    const node = JSON.parse(json);
+    if (node.type === 'asset') {
+      node.value.env = toIndex(node.value.env);
+    } else if (node.type === 'dependency') {
+      node.value.dependency.env = toIndex(node.value.dependency.env);
+    }
+    return JSON.stringify(node);
+  });
+
+  return {...serializedGraph, nodes, environments};
+}
 
 function getSerializedGraph() {
   let nodes = [

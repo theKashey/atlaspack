@@ -48,7 +48,7 @@ pub struct AssetRequest {
 pub struct AssetRequestOutput {
   pub asset: Arc<Asset>,
   pub discovered_assets: Vec<AssetWithDependencies>,
-  pub dependencies: Vec<Dependency>,
+  pub dependencies: Vec<Arc<Dependency>>,
 }
 
 #[async_trait]
@@ -129,7 +129,7 @@ impl Request for AssetRequest {
         asset: Arc::new(result.asset),
         // TODO: Need to decide whether a discovered asset will belong to the asset graph as it's own node
         discovered_assets: result.discovered_assets,
-        dependencies: result.dependencies,
+        dependencies: result.dependencies.into_iter().map(Arc::new).collect(),
       }),
       invalidations: result
         .invalidate_on_file_change

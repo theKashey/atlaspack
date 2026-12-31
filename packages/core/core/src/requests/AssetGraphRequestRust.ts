@@ -23,6 +23,7 @@ import type {
   AssetGraphRequestResult,
 } from './AssetGraphRequest';
 import {toEnvironmentRef} from '../EnvironmentManager';
+import type {EnvironmentRef} from '../EnvironmentManager';
 import {getEnvironmentHash} from '../Environment';
 import dumpGraphToGraphViz from '../dumpGraphToGraphViz';
 import assert from 'assert';
@@ -42,6 +43,8 @@ type SerializedAssetGraphDelta = {
   nodes: Array<any>;
   edges: Array<string>;
   updates: Array<any>;
+  // Asset and dependency nodes reference their environment by index into this table
+  environments?: Array<any>;
   safeToSkipBundling: boolean;
   hadPreviousGraph: boolean;
 };
@@ -283,6 +286,28 @@ export function getAssetGraph(
     return envId;
   };
 
+  let toNodeEnvironment = (env: Environment) => {
+    env.id = getFeatureFlag('environmentDeduplication')
+      ? getEnvironmentHash(env)
+      : getEnvId(env);
+    return toEnvironmentRef(env);
+  };
+
+  let environments: Array<any> = serializedGraph.environments ?? [];
+  let environmentRefs: Array<EnvironmentRef | undefined> = [];
+  let resolveEnvironment = (env: number | Environment): EnvironmentRef => {
+    if (typeof env !== 'number') {
+      return toNodeEnvironment(env);
+    }
+
+    let envRef = environmentRefs[env];
+    if (envRef === undefined) {
+      envRef = toNodeEnvironment(JSON.parse(environments[env]));
+      environmentRefs[env] = envRef;
+    }
+    return envRef;
+  };
+
   function describeNode(node: AssetGraphNode): Record<string, unknown> {
     const base = {type: node.type, id: node.id};
     if (node.type === 'asset') {
@@ -448,13 +473,8 @@ export function getAssetGraph(
 
       asset.committed = true;
       asset.contentKey = id;
-      asset.env.id = getFeatureFlag('environmentDeduplication')
-        ? // TODO: Rust can do this and avoid copying a significant amount of data over
-          getEnvironmentHash(asset.env)
-        : getEnvId(asset.env);
+      asset.env = resolveEnvironment(asset.env);
       asset.mapKey = `map:${asset.id}`;
-
-      asset.env = toEnvironmentRef(asset.env);
 
       // This is populated later when we map the edges between assets and dependencies
       asset.dependencies = new Map();
@@ -482,11 +502,7 @@ export function getAssetGraph(
       let {dependency, id} = node.value;
 
       dependency.id = id;
-      dependency.env.id = getFeatureFlag('environmentDeduplication')
-        ? // TODO: Rust can do this and avoid copying a significant amount of data over
-          getEnvironmentHash(dependency.env)
-        : getEnvId(dependency.env);
-      dependency.env = toEnvironmentRef(dependency.env);
+      dependency.env = resolveEnvironment(dependency.env);
 
       if (dependency.symbols != null) {
         dependency.symbols = new Map(dependency.symbols?.map(mapSymbols));

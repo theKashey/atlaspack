@@ -100,16 +100,16 @@ pub fn propagate_requested_symbols<F>(
             // to this dependency, otherwise attempt to match a named re-export.
             if sym.local == "*" {
               for wildcard in &dependency_wildcards {
-                if asset_graph.set_requested_symbol(&nested_dependency_id, wildcard.clone()) {
+                if asset_graph.request_symbol(&nested_dependency_id, wildcard) {
                   updated = true;
                 }
               }
             } else if dependency_re_exports.contains(&sym.local)
-              && asset_graph.set_requested_symbol(&nested_dependency_id, sym.exported.clone())
+              && asset_graph.request_symbol(&nested_dependency_id, &sym.exported)
             {
               updated = true;
             }
-          } else if asset_graph.set_requested_symbol(&nested_dependency_id, sym.exported.clone()) {
+          } else if asset_graph.request_symbol(&nested_dependency_id, &sym.exported) {
             // This is a normal import. Add the requested symbol.
             updated = true;
           }
@@ -117,7 +117,6 @@ pub fn propagate_requested_symbols<F>(
       }
 
       let state = asset_graph.get_dependency_state(&nested_dependency_id);
-      let nested_dependency = asset_graph.get_dependency(&nested_dependency_id).unwrap();
 
       // If the dependency was updated, propagate to the target asset if there is one,
       // or un-defer this dependency so we transform the requested asset.
@@ -125,7 +124,7 @@ pub fn propagate_requested_symbols<F>(
       if updated || *state == DependencyState::New {
         let outgoing_dep_assets = asset_graph.get_outgoing_neighbors(&nested_dependency_id);
         let Some(resolved_asset_id) = outgoing_dep_assets.first() else {
-          on_undeferred(nested_dependency_id, nested_dependency.clone());
+          on_undeferred(nested_dependency_id, nested_dependency);
           continue;
         };
 
