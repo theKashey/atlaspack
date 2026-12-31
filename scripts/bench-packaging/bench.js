@@ -101,6 +101,8 @@ async function main() {
     if (!(graph instanceof InternalBundleGraph)) {
       throw new Error('Expected a BundleGraph');
     }
+    // As runPackage does in a worker (absent on older versions).
+    graph.enableReadOnlyCaches?.();
     let bundles = graph.getBundles();
 
     let roundOutputs = {};

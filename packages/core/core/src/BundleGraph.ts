@@ -110,6 +110,14 @@ type SerializedBundleGraph = {
   conditions: Map<string, Condition>;
 };
 
+const SYMBOL_RESOLUTION_CACHE_BUNDLES = 64;
+const REEXPORT_LOOKUP_MIN_DEPENDENCIES = 4;
+
+type ReexportLookup = {
+  deps: Array<Dependency>;
+  byLocal: Map<Symbol | undefined, {dependencyIndex: number; symbol: Symbol}>;
+};
+
 function makeReadOnlySet<T>(set: Set<T>): ReadonlySet<T> {
   return new Proxy(set, {
     get(target: Set<T>, property: string) {
@@ -156,6 +164,13 @@ export default class BundleGraph {
   _contentHashVisited: Uint32Array = new Uint32Array(0);
   _contentHashContained: Uint32Array = new Uint32Array(0);
   _contentHashEpoch: number = 0;
+  /** Symbol resolutions by bundle id, then asset id and symbol. See enableReadOnlyCaches. */
+  _symbolResolutionCache: Map<
+    string,
+    Map<string, InternalSymbolResolution>
+  > | null = null;
+  /** See _getReexportLookup. */
+  _reexportLookupCache: Map<string, ReexportLookup | null> | null = null;
 
   constructor({
     graph,
@@ -2245,7 +2260,79 @@ export default class BundleGraph {
     return this._graph.filteredTraverse(filter, visit, bundleNodeId);
   }
 
+  /**
+   * Enables caching of query results that only hold while the graph is not
+   * mutated, e.g. in packager workers, which get their own copy of the graph.
+   */
+  enableReadOnlyCaches() {
+    this._symbolResolutionCache ??= new Map();
+    this._reexportLookupCache ??= new Map();
+  }
+
+  /**
+   * For assets with several dependencies (e.g. barrel files), the dependencies
+   * and, for each local name, the last dependency and symbol that reexport it.
+   * Only available with read-only caches.
+   */
+  _getReexportLookup(asset: Asset): ReexportLookup | null {
+    let cache = this._reexportLookupCache;
+    if (cache == null) {
+      return null;
+    }
+
+    let lookup = cache.get(asset.id);
+    if (lookup === undefined) {
+      lookup = null;
+      let deps = this.getDependencies(asset);
+      if (deps.length >= REEXPORT_LOOKUP_MIN_DEPENDENCIES) {
+        let byLocal: ReexportLookup['byLocal'] = new Map();
+        for (let i = 0; i < deps.length; i++) {
+          let depSymbols = deps[i].symbols;
+          if (depSymbols) {
+            for (let [symbol, {local}] of depSymbols) {
+              byLocal.set(local, {dependencyIndex: i, symbol});
+            }
+          }
+        }
+        lookup = {deps, byLocal};
+      }
+      cache.set(asset.id, lookup);
+    }
+    return lookup;
+  }
+
   getSymbolResolution(
+    asset: Asset,
+    symbol: Symbol,
+    boundary?: Bundle | null,
+  ): InternalSymbolResolution {
+    let cache = this._symbolResolutionCache;
+    if (cache == null) {
+      return this._getSymbolResolution(asset, symbol, boundary);
+    }
+
+    let boundaryId = boundary?.id ?? '';
+    let boundaryCache = cache.get(boundaryId);
+    if (boundaryCache == null) {
+      // Bundles are packaged a few at a time, so only keep the most recent
+      // ones to bound memory use.
+      if (cache.size >= SYMBOL_RESOLUTION_CACHE_BUNDLES) {
+        cache.delete(cache.keys().next().value as string);
+      }
+      boundaryCache = new Map();
+      cache.set(boundaryId, boundaryCache);
+    }
+
+    let key = asset.id + ':' + symbol;
+    let result = boundaryCache.get(key);
+    if (result == null) {
+      result = this._getSymbolResolution(asset, symbol, boundary);
+      boundaryCache.set(key, result);
+    }
+    return result;
+  }
+
+  _getSymbolResolution(
     asset: Asset,
     symbol: Symbol,
     boundary?: Bundle | null,
@@ -2265,7 +2352,8 @@ export default class BundleGraph {
     let found = false;
     let nonStaticDependency = false;
     let skipped = false;
-    let deps = this.getDependencies(asset);
+    let reexports = this._getReexportLookup(asset);
+    let deps = reexports?.deps ?? this.getDependencies(asset);
     let potentialResults = [];
     for (let i = deps.length - 1; i >= 0; i--) {
       let dep = deps[i];
@@ -2277,9 +2365,18 @@ export default class BundleGraph {
       // If this is a re-export, find the original module. The last export
       // with a matching local wins.
       let depSymbol;
-      for (let [key, val] of depSymbols) {
-        if (val.local === identifier) {
-          depSymbol = key;
+      if (reexports != null) {
+        // The loop always ends at the first match, which is the last
+        // dependency that has one.
+        let match = reexports.byLocal.get(identifier);
+        if (match != null && match.dependencyIndex === i) {
+          depSymbol = match.symbol;
+        }
+      } else {
+        for (let [key, val] of depSymbols) {
+          if (val.local === identifier) {
+            depSymbol = key;
+          }
         }
       }
       if (depSymbol != null) {

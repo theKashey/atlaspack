@@ -152,6 +152,11 @@ export async function runPackage(
 ): Promise<RunPackagerRunnerResult> {
   let bundleGraph = workerApi.getSharedReference(bundleGraphReference);
   invariant(bundleGraph instanceof BundleGraph);
+  // A worker's copy of the graph is only read. In the main thread the graph
+  // may still be mutated by later builds.
+  if (WorkerFarm.isWorker()) {
+    bundleGraph.enableReadOnlyCaches();
+  }
   let options = loadOptions(optionsRef, workerApi);
   let atlaspackConfig = await loadConfig(configCachePath, options);
 
