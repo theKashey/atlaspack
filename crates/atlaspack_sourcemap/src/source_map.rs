@@ -3,22 +3,27 @@ use std::io;
 use std::path::Path;
 
 use crate::mapping::{Mapping, OriginalLocation};
-use crate::mapping_line::MappingLine;
+use crate::mapping_line::{ArchivedLineMapping, LineMapping, MappingLine};
 use crate::sourcemap_error::{SourceMapError, SourceMapErrorType};
-use crate::utils::make_relative_path;
-use crate::vlq_utils::{is_mapping_separator, read_relative_vlq};
+use crate::utils::relative_path;
+use crate::vlq_utils::{encode_vlq, is_mapping_separator, read_relative_vlq};
 use data_url::DataUrl;
 use rkyv::AlignedVec;
 use rkyv::{
   Archive, Deserialize, Infallible, Serialize, archived_root,
   ser::{
     Serializer,
-    serializers::{AlignedSerializer, AllocScratch, CompositeSerializer},
+    serializers::{
+      AlignedSerializer, AllocScratch, CompositeSerializer, FallbackScratch, HeapScratch,
+      WriteSerializer,
+    },
   },
 };
 use serde::ser::Serializer as SerdeSerializer;
 use serde::{Deserialize as SerdeDeserialize, Serialize as SerdeSerialize};
 use std::borrow::Cow;
+
+type BufferScratch = FallbackScratch<HeapScratch<4096>, AllocScratch>;
 
 #[derive(Archive, Serialize, Deserialize, Debug, Default, Clone)]
 pub struct SourceMapInner {
@@ -243,94 +248,150 @@ impl SourceMap {
   where
     W: io::Write,
   {
-    let mut last_generated_line: u32 = 0;
+    for line in self.inner.mapping_lines.iter_mut() {
+      line.ensure_sorted();
+    }
+    self.write_vlq_unmodified(output)
+  }
+
+  /// `write_vlq` without sorting the lines in place: an unsorted line is sorted in a copy.
+  fn write_vlq_unmodified<W>(&self, output: &mut W) -> Result<(), SourceMapError>
+  where
+    W: io::Write,
+  {
+    const FLUSH_AT: usize = 64 * 1024;
+
     let mut previous_source: i64 = 0;
     let mut previous_original_line: i64 = 0;
     let mut previous_original_column: i64 = 0;
     let mut previous_name: i64 = 0;
+    let mut buf: Vec<u8> = Vec::with_capacity(self.vlq_size_hint().min(FLUSH_AT) + 1024);
+    let mut sorted_copy: Vec<LineMapping> = Vec::new();
 
-    for (generated_line, line_content) in self.inner.mapping_lines.iter_mut().enumerate() {
-      let mut previous_generated_column: u32 = 0;
-      let cloned_generated_line = generated_line as u32;
-      if cloned_generated_line > 0 {
-        // Write a ';' for each line between this and last line, way more efficient than storing empty lines or looping...
-        output.write_all(&b";".repeat((cloned_generated_line - last_generated_line) as usize))?;
+    for (generated_line, line_content) in self.inner.mapping_lines.iter().enumerate() {
+      if generated_line > 0 {
+        buf.push(b';');
       }
 
-      line_content.ensure_sorted();
+      let mappings = if line_content.is_sorted {
+        &line_content.mappings
+      } else {
+        sorted_copy.clear();
+        sorted_copy.extend_from_slice(&line_content.mappings);
+        sorted_copy.sort_by(|a, b| a.generated_column.cmp(&b.generated_column));
+        &sorted_copy
+      };
 
-      let mut is_first_mapping: bool = true;
-      for mapping in &line_content.mappings {
-        let generated_column = mapping.generated_column;
-        let original_location_option = &mapping.original;
-        if !is_first_mapping {
-          output.write_all(b",")?;
+      let mut previous_generated_column: u32 = 0;
+      for (i, mapping) in mappings.iter().enumerate() {
+        if i > 0 {
+          buf.push(b',');
         }
 
-        vlq::encode(
+        let generated_column = mapping.generated_column;
+        encode_vlq(
           (generated_column - previous_generated_column) as i64,
-          output,
-        )?;
+          &mut buf,
+        );
         previous_generated_column = generated_column;
 
         // Source should only be written if there is any
-        if let Some(original) = &original_location_option {
+        if let Some(original) = &mapping.original {
           let original_source = original.source as i64;
-          vlq::encode(original_source - previous_source, output)?;
+          encode_vlq(original_source - previous_source, &mut buf);
           previous_source = original_source;
 
           let original_line = original.original_line as i64;
-          vlq::encode(original_line - previous_original_line, output)?;
+          encode_vlq(original_line - previous_original_line, &mut buf);
           previous_original_line = original_line;
 
           let original_column = original.original_column as i64;
-          vlq::encode(original_column - previous_original_column, output)?;
+          encode_vlq(original_column - previous_original_column, &mut buf);
           previous_original_column = original_column;
 
           if let Some(name) = original.name {
             let original_name = name as i64;
-            vlq::encode(original_name - previous_name, output)?;
+            encode_vlq(original_name - previous_name, &mut buf);
             previous_name = original_name;
           }
         }
 
-        is_first_mapping = false;
+        if buf.len() >= FLUSH_AT {
+          output.write_all(&buf)?;
+          buf.clear();
+        }
       }
-
-      last_generated_line = cloned_generated_line;
     }
+    output.write_all(&buf)?;
 
     Ok(())
   }
 
+  /// The VLQ `mappings` string as bytes, written into a buffer sized up front.
+  pub fn to_vlq_mappings(&mut self) -> Result<Vec<u8>, SourceMapError> {
+    let mut output = Vec::with_capacity(self.vlq_size_hint());
+    self.write_vlq(&mut output)?;
+    Ok(output)
+  }
+
+  /// A capacity hint for the VLQ mappings string, so it is not regrown while writing.
+  fn vlq_size_hint(&self) -> usize {
+    let mappings: usize = self
+      .inner
+      .mapping_lines
+      .iter()
+      .map(|l| l.mappings.len())
+      .sum();
+    mappings * 8 + self.inner.mapping_lines.len()
+  }
+
   pub fn add_source(&mut self, source: &str) -> u32 {
-    let relative_source = make_relative_path(self.project_root.as_str(), source);
-    let Some(indexes) = self.indexes.as_deref_mut() else {
-      return match self
+    let relative_source = relative_path(self.project_root.as_str(), source);
+    self.intern_source(relative_source)
+  }
+
+  /// `add_source` that reuses `source`'s allocation when it is already relative.
+  fn add_source_owned(&mut self, source: String) -> u32 {
+    match relative_path(self.project_root.as_str(), &source) {
+      Cow::Borrowed(relative) if relative.len() == source.len() => {
+        let index = self.find_source(&source);
+        index.unwrap_or_else(|| self.push_source(source))
+      }
+      relative => self.intern_source(relative),
+    }
+  }
+
+  fn intern_source(&mut self, relative_source: Cow<'_, str>) -> u32 {
+    match self.find_source(&relative_source) {
+      Some(i) => i,
+      None => self.push_source(relative_source.into_owned()),
+    }
+  }
+
+  fn find_source(&mut self, relative_source: &str) -> Option<u32> {
+    match self.indexes.as_deref_mut() {
+      None => self
         .inner
         .sources
         .iter()
-        .position(|s| relative_source.eq(s))
-      {
-        Some(i) => i as u32,
-        None => {
-          self.inner.sources.push(relative_source);
-          (self.inner.sources.len() - 1) as u32
-        }
-      };
-    };
-    let index = &mut indexes.sources;
-    index.sync(&self.inner.sources);
-    match index.find(&self.inner.sources, &relative_source) {
-      Some(i) => i,
-      None => {
-        let i = self.inner.sources.len() as u32;
-        index.insert_new(&relative_source, i);
-        index.indexed += 1;
-        self.inner.sources.push(relative_source);
-        i
+        .position(|s| relative_source == s)
+        .map(|i| i as u32),
+      Some(indexes) => {
+        indexes.sources.sync(&self.inner.sources);
+        indexes.sources.find(&self.inner.sources, relative_source)
       }
     }
+  }
+
+  // Callers must have checked with `find_source` that `relative_source` is new.
+  fn push_source(&mut self, relative_source: String) -> u32 {
+    let i = self.inner.sources.len() as u32;
+    if let Some(indexes) = self.indexes.as_deref_mut() {
+      indexes.sources.insert_new(&relative_source, i);
+      indexes.sources.indexed += 1;
+    }
+    self.inner.sources.push(relative_source);
+    i
   }
 
   pub fn add_sources<I: AsRef<str>>(&mut self, sources: Vec<I>) -> Vec<u32> {
@@ -343,7 +404,7 @@ impl SourceMap {
   }
 
   pub fn get_source_index(&self, source: &str) -> Result<Option<u32>, SourceMapError> {
-    let normalized_source = make_relative_path(self.project_root.as_str(), source);
+    let normalized_source = relative_path(self.project_root.as_str(), source);
     if let Some(indexes) = &self.indexes
       && indexes.sources.is_complete(&self.inner.sources)
     {
@@ -377,27 +438,43 @@ impl SourceMap {
   }
 
   pub fn add_name(&mut self, name: &str) -> u32 {
-    let Some(indexes) = self.indexes.as_deref_mut() else {
-      return match self.inner.names.iter().position(|s| name.eq(s)) {
-        Some(i) => i as u32,
-        None => {
-          self.inner.names.push(String::from(name));
-          (self.inner.names.len() - 1) as u32
-        }
-      };
-    };
-    let index = &mut indexes.names;
-    index.sync(&self.inner.names);
-    match index.find(&self.inner.names, name) {
+    match self.find_name(name) {
       Some(i) => i,
-      None => {
-        let i = self.inner.names.len() as u32;
-        index.insert_new(name, i);
-        index.indexed += 1;
-        self.inner.names.push(String::from(name));
-        i
+      None => self.push_name(String::from(name)),
+    }
+  }
+
+  fn add_name_owned(&mut self, name: String) -> u32 {
+    match self.find_name(&name) {
+      Some(i) => i,
+      None => self.push_name(name),
+    }
+  }
+
+  fn find_name(&mut self, name: &str) -> Option<u32> {
+    match self.indexes.as_deref_mut() {
+      None => self
+        .inner
+        .names
+        .iter()
+        .position(|s| name == s)
+        .map(|i| i as u32),
+      Some(indexes) => {
+        indexes.names.sync(&self.inner.names);
+        indexes.names.find(&self.inner.names, name)
       }
     }
+  }
+
+  // Callers must have checked with `find_name` that `name` is new.
+  fn push_name(&mut self, name: String) -> u32 {
+    let i = self.inner.names.len() as u32;
+    if let Some(indexes) = self.indexes.as_deref_mut() {
+      indexes.names.insert_new(&name, i);
+      indexes.names.indexed += 1;
+    }
+    self.inner.names.push(name);
+    i
   }
 
   pub fn add_names<I: AsRef<str>>(&mut self, names: Vec<I>) -> Vec<u32> {
@@ -437,27 +514,24 @@ impl SourceMap {
     source_index: usize,
     source_content: &str,
   ) -> Result<(), SourceMapError> {
+    self.set_source_content_with(source_index, source_content, String::from)
+  }
+
+  fn set_source_content_with<T>(
+    &mut self,
+    source_index: usize,
+    source_content: T,
+    into_string: impl FnOnce(T) -> String,
+  ) -> Result<(), SourceMapError> {
     if self.inner.sources.is_empty() || source_index > self.inner.sources.len() - 1 {
       return Err(SourceMapError::new(SourceMapErrorType::SourceOutOfRange));
     }
 
-    let sources_content_len = self.inner.sources_content.len();
-    if sources_content_len > source_index {
-      self.inner.sources_content[source_index] = String::from(source_content);
-    } else {
-      self
-        .inner
-        .sources_content
-        .reserve((source_index + 1) - sources_content_len);
-      let items_to_add = source_index - sources_content_len;
-      for _n in 0..items_to_add {
-        self.inner.sources_content.push(String::from(""));
-      }
-      self
-        .inner
-        .sources_content
-        .push(String::from(source_content));
+    let sources_content = &mut self.inner.sources_content;
+    if sources_content.len() <= source_index {
+      sources_content.resize_with(source_index + 1, String::new);
     }
+    sources_content[source_index] = into_string(source_content);
 
     Ok(())
   }
@@ -478,20 +552,47 @@ impl SourceMap {
   // Write the sourcemap instance to a buffer (for node-bindings compatibility)
   pub fn to_buffer(&self, output: &mut AlignedVec) -> Result<(), SourceMapError> {
     output.clear();
+    output.reserve(self.buffer_size_hint());
     let mut serializer = CompositeSerializer::new(
       AlignedSerializer::new(output),
-      AllocScratch::default(),
+      BufferScratch::default(),
       Infallible,
     );
     serializer.serialize_value(&self.inner)?;
     Ok(())
   }
 
-  // Convenience method that matches the existing wrapper API
+  /// `to_buffer` into a plain `Vec`, with the same bytes. Serialising straight into the `Vec`
+  /// avoids copying out of an `AlignedVec`.
   pub fn to_buffer_vec(&self) -> Result<Vec<u8>, SourceMapError> {
-    let mut output = AlignedVec::new();
-    self.to_buffer(&mut output)?;
-    Ok(output.into_vec())
+    let mut output = Vec::with_capacity(self.buffer_size_hint());
+    let mut serializer = CompositeSerializer::new(
+      WriteSerializer::new(&mut output),
+      BufferScratch::default(),
+      Infallible,
+    );
+    serializer.serialize_value(&self.inner)?;
+    Ok(output)
+  }
+
+  /// Roughly the archived size of `inner`, so the output buffer is not regrown while writing.
+  fn buffer_size_hint(&self) -> usize {
+    let strings: usize = [
+      &self.inner.sources,
+      &self.inner.sources_content,
+      &self.inner.names,
+    ]
+    .iter()
+    .flat_map(|v| v.iter())
+    .map(|s| s.len() + 8)
+    .sum();
+    let lines: usize = self
+      .inner
+      .mapping_lines
+      .iter()
+      .map(|l| 16 + l.mappings.len() * std::mem::size_of::<ArchivedLineMapping>())
+      .sum();
+    strings + lines + 64
   }
 
   // Create a sourcemap instance from a buffer
@@ -511,34 +612,28 @@ impl SourceMap {
     sourcemap: &mut SourceMap,
     line_offset: i64,
   ) -> Result<(), SourceMapError> {
+    // The donor's strings are moved rather than copied; it is left empty.
     self.inner.sources.reserve(sourcemap.inner.sources.len());
-    let mut source_indexes = Vec::with_capacity(sourcemap.inner.sources.len());
     let sources = std::mem::take(&mut sourcemap.inner.sources);
     if let Some(indexes) = sourcemap.indexes.as_deref_mut() {
       indexes.sources.clear();
     }
-    for s in sources.iter() {
-      source_indexes.push(self.add_source(s));
-    }
+    let source_indexes: Vec<u32> = sources
+      .into_iter()
+      .map(|s| self.add_source_owned(s))
+      .collect();
 
     self.inner.names.reserve(sourcemap.inner.names.len());
-    let mut names_indexes = Vec::with_capacity(sourcemap.inner.names.len());
     let names = std::mem::take(&mut sourcemap.inner.names);
     if let Some(indexes) = sourcemap.indexes.as_deref_mut() {
       indexes.names.clear();
     }
-    for n in names.iter() {
-      names_indexes.push(self.add_name(n));
-    }
+    let names_indexes: Vec<u32> = names.into_iter().map(|n| self.add_name_owned(n)).collect();
 
-    self
-      .inner
-      .sources_content
-      .reserve(sourcemap.inner.sources_content.len());
     let sources_content = std::mem::take(&mut sourcemap.inner.sources_content);
-    for (i, source_content_str) in sources_content.iter().enumerate() {
+    for (i, source_content) in sources_content.into_iter().enumerate() {
       if let Some(source_index) = source_indexes.get(i) {
-        self.set_source_content(*source_index as usize, source_content_str)?;
+        self.set_source_content_with(*source_index as usize, source_content, |s| s)?;
       }
     }
 
@@ -678,29 +773,29 @@ impl SourceMap {
       }
     }
 
-    let mut input = input.iter().cloned().peekable();
-    while let Some(byte) = input.peek().cloned() {
+    let mut pos = 0;
+    while let Some(&byte) = input.get(pos) {
       match byte {
         b';' => {
           generated_line += 1;
           generated_column = column_offset;
-          input.next().unwrap();
+          pos += 1;
         }
         b',' => {
-          input.next().unwrap();
+          pos += 1;
         }
         _ => {
           // First is a generated column that is always present.
-          read_relative_vlq(&mut generated_column, &mut input)?;
+          read_relative_vlq(&mut generated_column, input, &mut pos)?;
 
           // Read source, original line, and original column if the
           // mapping has them.
-          let original = if input.peek().cloned().is_none_or(is_mapping_separator) {
+          let original = if input.get(pos).copied().is_none_or(is_mapping_separator) {
             None
           } else {
-            read_relative_vlq(&mut source, &mut input)?;
-            read_relative_vlq(&mut original_line, &mut input)?;
-            read_relative_vlq(&mut original_column, &mut input)?;
+            read_relative_vlq(&mut source, input, &mut pos)?;
+            read_relative_vlq(&mut original_line, input, &mut pos)?;
+            read_relative_vlq(&mut original_column, input, &mut pos)?;
             Some(OriginalLocation::new(
               original_line as u32,
               original_column as u32,
@@ -710,10 +805,10 @@ impl SourceMap {
                   return Err(SourceMapError::new(SourceMapErrorType::SourceOutOfRange));
                 }
               },
-              if input.peek().cloned().is_none_or(is_mapping_separator) {
+              if input.get(pos).copied().is_none_or(is_mapping_separator) {
                 None
               } else {
-                read_relative_vlq(&mut name, &mut input)?;
+                read_relative_vlq(&mut name, input, &mut pos)?;
                 Some(match name_indexes.get(name as usize) {
                   Some(v) => *v,
                   None => {
@@ -855,8 +950,15 @@ impl SourceMap {
   }
 
   pub fn to_json(&mut self, source_root: Option<&str>) -> Result<String, SourceMapError> {
-    let mut vlq_output: Vec<u8> = Vec::new();
-    self.write_vlq(&mut vlq_output)?;
+    for line in self.inner.mapping_lines.iter_mut() {
+      line.ensure_sorted();
+    }
+    self.to_json_unmodified(source_root)
+  }
+
+  fn to_json_unmodified(&self, source_root: Option<&str>) -> Result<String, SourceMapError> {
+    let mut vlq_output: Vec<u8> = Vec::with_capacity(self.vlq_size_hint());
+    self.write_vlq_unmodified(&mut vlq_output)?;
 
     #[derive(serde::Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -940,8 +1042,7 @@ impl SerdeSerialize for SourceMap {
     S: SerdeSerializer,
   {
     let json = self
-      .clone()
-      .to_json(None)
+      .to_json_unmodified(None)
       .map_err(|err| serde::ser::Error::custom(err.to_string()))?;
 
     serializer.serialize_str(&json)
@@ -962,6 +1063,7 @@ mod tests {
   use std::path::PathBuf;
 
   use crate::mapping::OriginalLocation;
+  use crate::utils::make_relative_path;
   use pretty_assertions::assert_eq;
 
   use super::*;
@@ -1438,6 +1540,38 @@ mod tests {
     assert_eq!(source_map.get_sources(), &expected.sources);
     assert_eq!(source_map.get_mappings(), expected.mappings);
 
+    Ok(())
+  }
+
+  #[test]
+  fn buffer_vec_matches_aligned_buffer_and_serialise_leaves_map_unsorted() -> anyhow::Result<()> {
+    let root = PathBuf::from("/root");
+    let mut sm = SourceMap::new(&root);
+    let source = sm.add_source("/root/a.js");
+    sm.set_source_content(source as usize, "content")?;
+    let name = sm.add_name("n");
+    for (line, column) in [(0, 9), (0, 2), (0, 2), (2, 5), (2, 1), (1, 0)] {
+      sm.add_mapping(
+        line,
+        column,
+        Some(OriginalLocation::new(column, line, source, Some(name))),
+      );
+    }
+
+    let mut aligned = AlignedVec::new();
+    sm.to_buffer(&mut aligned)?;
+    let unsorted = sm.to_buffer_vec()?;
+    assert_eq!(unsorted, aligned.as_slice());
+
+    let serialised = serde_json::to_string(&sm)?;
+    assert_eq!(sm.to_buffer_vec()?, unsorted);
+    assert_eq!(
+      serialised,
+      serde_json::to_string(&sm.clone().to_json(None)?)?
+    );
+    // Sorting in place does change the buffer, so the check above is meaningful.
+    sm.to_json(None)?;
+    assert_ne!(sm.to_buffer_vec()?, unsorted);
     Ok(())
   }
 

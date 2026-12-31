@@ -4,7 +4,6 @@ use napi::{
   bindgen_prelude::{Array, Buffer, ToNapiValue},
 };
 use napi_derive::napi;
-use rkyv::AlignedVec;
 use std::path::Path;
 
 #[cfg(target_os = "macos")]
@@ -160,13 +159,8 @@ impl JsSourceMap {
 
   #[napi]
   pub fn to_buffer(&self) -> Result<Buffer> {
-    let mut buffer_data = AlignedVec::new();
-    self
-      .source_map
-      .to_buffer(&mut buffer_data)
-      .map_err(to_napi_error)?;
-
-    Ok(buffer_data.into_vec().into())
+    let buffer_data = self.source_map.to_buffer_vec().map_err(to_napi_error)?;
+    Ok(buffer_data.into())
   }
 
   #[napi]
@@ -209,11 +203,7 @@ impl JsSourceMap {
   #[napi(js_name = "toVLQ")]
   #[allow(clippy::wrong_self_convention)]
   pub fn to_vlq(&mut self, env: Env) -> Result<JsObject> {
-    let mut vlq_output: Vec<u8> = vec![];
-    self
-      .source_map
-      .write_vlq(&mut vlq_output)
-      .map_err(to_napi_error)?;
+    let vlq_output = self.source_map.to_vlq_mappings().map_err(to_napi_error)?;
     let vlq_string = env.create_string_latin1(vlq_output.as_slice())?;
     let mut result_obj: JsObject = env.create_object()?;
     result_obj.set_named_property("mappings", vlq_string)?;
