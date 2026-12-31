@@ -1674,43 +1674,54 @@ export default class BundleGraph {
       return referencedAssets;
     }
 
-    // Collect every bundle reachable from the bundles in this bundle's groups
-    // that could reference an asset in this bundle.
-    let siblingBundles = new Set(
-      this.getBundleGroupsContainingBundle(bundle).flatMap((bundleGroup) =>
-        this.getBundlesInBundleGroup(bundleGroup, {includeInline: true}),
-      ),
-    );
-    let context = fromEnvironmentId(bundle.env).context;
-    let visitedBundles: Set<Bundle> = new Set();
-    let referencingBundleNodeIds: Set<NodeId> = new Set();
-    for (let referencer of siblingBundles) {
-      this.traverseBundles((descendant, _, actions) => {
-        if (descendant.id === bundle.id) {
-          return;
-        }
-
-        if (visitedBundles.has(descendant)) {
-          actions.skipChildren();
-          return;
-        }
-
-        visitedBundles.add(descendant);
-
-        // Children are still traversed, as they might be the right type.
-        if (
-          descendant.type === bundle.type &&
-          fromEnvironmentId(descendant.env).context === context
-        ) {
-          referencingBundleNodeIds.add(
-            graph.getNodeIdByContentKey(descendant.id),
-          );
-        }
-      }, referencer);
+    // A referencing bundle must be reachable (via bundle/references edges) from
+    // a bundle in one of this bundle's groups. Rather than walking everything
+    // reachable from those siblings, walk up from the (few) bundles that
+    // contain each candidate's incoming dependencies.
+    let siblingNodeIds: Set<NodeId> = new Set();
+    for (let bundleGroup of this.getBundleGroupsContainingBundle(bundle)) {
+      for (let sibling of this.getBundlesInBundleGroup(bundleGroup, {
+        includeInline: true,
+      })) {
+        siblingNodeIds.add(graph.getNodeIdByContentKey(sibling.id));
+      }
     }
+    let context = fromEnvironmentId(bundle.env).context;
+    let bundleEdgeTypes = [
+      bundleGraphEdgeTypes.bundle,
+      bundleGraphEdgeTypes.references,
+    ];
+    let isReferencingBundle: Map<NodeId, boolean> = new Map();
+    let checkReferencingBundle = (bundleNodeId: NodeId): boolean => {
+      let result = isReferencingBundle.get(bundleNodeId);
+      if (result != null) {
+        return result;
+      }
 
-    // Instead of checking every candidate against every reachable bundle, look
-    // up the (few) bundles that contain each incoming dependency.
+      result = false;
+      let node = nullthrows(graph.getNode(bundleNodeId));
+      if (
+        node.type === 'bundle' &&
+        node.value.id !== bundle.id &&
+        node.value.type === bundle.type &&
+        fromEnvironmentId(node.value.env).context === context
+      ) {
+        graph.traverseAncestors(
+          bundleNodeId,
+          (nodeId, _, actions) => {
+            if (siblingNodeIds.has(nodeId)) {
+              result = true;
+              actions.stop();
+            }
+          },
+          bundleEdgeTypes,
+        );
+      }
+
+      isReferencingBundle.set(bundleNodeId, result);
+      return result;
+    };
+
     for (let {asset, assetNodeId, dependencyNodeIds} of candidates) {
       let isReferenced = false;
       for (let dependencyNodeId of dependencyNodeIds) {
@@ -1718,7 +1729,7 @@ export default class BundleGraph {
           dependencyNodeId,
           (bundleNodeId) => {
             if (
-              referencingBundleNodeIds.has(bundleNodeId) &&
+              checkReferencingBundle(bundleNodeId) &&
               !graph.hasEdge(
                 bundleNodeId,
                 assetNodeId,
