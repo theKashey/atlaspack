@@ -571,16 +571,16 @@ pub fn transform(
                     config.insert_node_globals
                   ),
 
-                  // Transpile new syntax to older syntax if needed
-                  Optional::new(
-                        preset_env::transform_from_env(
-                          unresolved_mark,
-                          Some(&comments),
-                          preset_env::EnvConfig::from(preset_env_config),
-                          assumptions
-                        ),
-                    should_run_preset_env,
-                  ),
+                  // Transpile new syntax to older syntax if needed.
+                  // Constructing the preset-env pass is expensive, so only do it when it runs.
+                  should_run_preset_env.then(|| {
+                    preset_env::transform_from_env(
+                      unresolved_mark,
+                      Some(&comments),
+                      preset_env::EnvConfig::from(preset_env_config),
+                      assumptions,
+                    )
+                  }),
 
                   // Inject SWC helpers if needed.
                   helpers::inject_helpers(global_mark),

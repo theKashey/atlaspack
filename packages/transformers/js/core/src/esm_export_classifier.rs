@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 
 use swc_core::common::Mark;
 use swc_core::ecma::ast::*;
@@ -37,13 +38,13 @@ impl SymbolInfo {
 }
 
 pub struct SymbolsInfo {
-  pub id_to_symbol_info: HashMap<Id, SymbolInfo>,
+  pub id_to_symbol_info: FxHashMap<Id, SymbolInfo>,
 }
 
 impl SymbolsInfo {
   fn new() -> Self {
     Self {
-      id_to_symbol_info: HashMap::new(),
+      id_to_symbol_info: FxHashMap::default(),
     }
   }
 
@@ -76,8 +77,8 @@ impl Default for SymbolsInfo {
 
 pub struct ExportScannerVisitor<'a> {
   // Keep track of exported idenifiers (values are the export names)
-  exported_identifiers: HashMap<Id, HashSet<Id>>,
-  reassignments: HashSet<Id>,
+  exported_identifiers: FxHashMap<Id, FxHashSet<Id>>,
+  reassignments: FxHashSet<Id>,
   symbols_info: &'a mut SymbolsInfo,
   unresolved_mark: Mark,
   is_cjs_module: bool,
@@ -95,8 +96,8 @@ fn export_kind_from_decl(decl: &VarDecl) -> ExportKind {
 impl<'a> ExportScannerVisitor<'a> {
   fn new(symbols_info: &'a mut SymbolsInfo, unresolved_mark: Mark) -> ExportScannerVisitor<'a> {
     Self {
-      exported_identifiers: HashMap::new(),
-      reassignments: HashSet::new(),
+      exported_identifiers: FxHashMap::default(),
+      reassignments: FxHashSet::default(),
       symbols_info,
       unresolved_mark,
       is_cjs_module: false,
@@ -401,7 +402,7 @@ impl Visit for ExportScannerVisitor<'_> {
   }
 
   fn visit_member_expr(&mut self, node: &MemberExpr) {
-    if match_member_expr(node, vec!["module", "exports"], self.unresolved_mark) {
+    if match_member_expr(node, &["module", "exports"], self.unresolved_mark) {
       self.is_cjs_module = true;
     }
     match (&*node.obj, &node.prop) {
@@ -432,16 +433,16 @@ impl Visit for ExportScannerVisitor<'_> {
 }
 
 pub struct BindingVisitor<'a> {
-  exported_identifiers: &'a mut HashMap<Id, HashSet<Id>>,
-  reassignments: &'a mut HashSet<Id>,
+  exported_identifiers: &'a mut FxHashMap<Id, FxHashSet<Id>>,
+  reassignments: &'a mut FxHashSet<Id>,
   symbols_info: &'a mut SymbolsInfo,
 }
 
 impl<'a> BindingVisitor<'a> {
   fn new(
     symbols_info: &'a mut SymbolsInfo,
-    exported_identifiers: &'a mut HashMap<Id, HashSet<Id>>,
-    reassignments: &'a mut HashSet<Id>,
+    exported_identifiers: &'a mut FxHashMap<Id, FxHashSet<Id>>,
+    reassignments: &'a mut FxHashSet<Id>,
   ) -> Self {
     Self {
       symbols_info,

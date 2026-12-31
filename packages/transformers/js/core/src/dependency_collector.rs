@@ -334,10 +334,7 @@ impl VisitMut for DependencyCollector<'_> {
       Callee::Import(_) => DependencyKind::DynamicImport,
       Callee::Expr(expr) => {
         match &**expr {
-          Expr::Ident(ident)
-            if self.config.conditional_bundling
-              && ident.sym.to_string().as_str() == "importCond" =>
-          {
+          Expr::Ident(ident) if self.config.conditional_bundling && &*ident.sym == "importCond" => {
             DependencyKind::ConditionalImport
           }
           Expr::Ident(ident) => {
@@ -347,7 +344,7 @@ impl VisitMut for DependencyCollector<'_> {
               return;
             }
 
-            match ident.sym.to_string().as_str() {
+            match &*ident.sym {
               "require" => {
                 if self.in_promise {
                   DependencyKind::DynamicImport
@@ -454,12 +451,12 @@ impl VisitMut for DependencyCollector<'_> {
             }
           }
           Expr::Member(member) => {
-            if match_member_expr(member, vec!["module", "require"], self.unresolved_mark) {
+            if match_member_expr(member, &["module", "require"], self.unresolved_mark) {
               DependencyKind::Require
             } else if self.config.is_browser
               && match_member_expr(
                 member,
-                vec!["navigator", "serviceWorker", "register"],
+                &["navigator", "serviceWorker", "register"],
                 self.unresolved_mark,
               )
             {
@@ -467,7 +464,7 @@ impl VisitMut for DependencyCollector<'_> {
             } else if self.config.is_browser
               && match_member_expr(
                 member,
-                vec!["CSS", "paintWorklet", "addModule"],
+                &["CSS", "paintWorklet", "addModule"],
                 self.unresolved_mark,
               )
             {
@@ -477,7 +474,7 @@ impl VisitMut for DependencyCollector<'_> {
 
               // Match compiled dynamic imports (Atlaspack)
               // Promise.resolve(require('foo'))
-              if match_member_expr(member, vec!["Promise", "resolve"], self.unresolved_mark)
+              if match_member_expr(member, &["Promise", "resolve"], self.unresolved_mark)
                 && let Some(expr) = node.args.first()
                 && match_require(&expr.expr, self.unresolved_mark, Mark::fresh(Mark::root()))
                   .is_some()
@@ -497,13 +494,13 @@ impl VisitMut for DependencyCollector<'_> {
               if let Expr::Call(call) = &*member.obj
                 && let Callee::Expr(e) = &call.callee
                   && let Expr::Member(m) = &**e
-                    && match_member_expr(m, vec!["Promise", "resolve"], self.unresolved_mark) &&
+                    && match_member_expr(m, &["Promise", "resolve"], self.unresolved_mark) &&
                       // Make sure the arglist is empty.
                       // I.e. do not proceed with the below unless Promise.resolve has an empty arglist
                       // because build_promise_chain() will not work in this case.
                       call.args.is_empty()
                       && let MemberProp::Ident(id) = &member.prop
-                        && id.sym.to_string().as_str() == "then"
+                        && &*id.sym == "then"
                           && let Some(arg) = node.args.first()
               {
                 match &*arg.expr {
@@ -1019,11 +1016,13 @@ impl VisitMut for DependencyCollector<'_> {
 
   fn visit_mut_var_declarator(&mut self, node: &mut VarDeclarator) {
     if self.config.conditional_bundling
-      && let Some(init) = node.init.clone()
-      && let Expr::Call(call) = *init
+      && let Some(init) = &node.init
+      && let Expr::Call(call) = &**init
       && let Callee::Expr(callee) = &call.callee
       && let Expr::Ident(ident) = &**callee
       && ident.sym.as_str() == "importCond"
+      && let Some(init) = node.init.take()
+      && let Expr::Call(call) = *init
     {
       // Drill down to default value in source, as the importCond API accesses this value directly
       node.init = Some(Box::new(Expr::Member(MemberExpr {
