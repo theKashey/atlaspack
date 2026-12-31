@@ -17,6 +17,9 @@ opt-level = 3
 [profile.release]
 # The debug symbols are built for release and then sent to sentry in CI
 debug = true
+# Fat LTO with codegen-units = 1 nearly triples the cold build time and measured
+# slower than thin LTO on end-to-end builds
+lto = "thin"
 
 [workspace.lints.rust]
 elided_lifetimes_in_paths = "allow"
