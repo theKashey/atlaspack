@@ -66,13 +66,36 @@ pub type CacheRef = Arc<DynCacheHandler>;
 type ChannelRequestResult = anyhow::Result<(Arc<RequestResult>, RequestId, bool)>;
 pub type RequestResultReceiver = Receiver<ChannelRequestResult>;
 pub type RequestResultSender = Sender<ChannelRequestResult>;
-type AsyncRequestResult = anyhow::Result<(Arc<RequestResult>, RequestId, bool)>;
+
+/// Where the result of a queued request is delivered.
+#[derive(Debug)]
+pub enum RequestResponder {
+  /// A channel shared by many requests, drained by a synchronous consumer
+  Channel(RequestResultSender),
+  /// A single awaiting future, see [`RunRequestContext::execute_request`]
+  Oneshot(oneshot::Sender<ChannelRequestResult>),
+}
+
+impl RequestResponder {
+  pub(crate) fn send(self, result: ChannelRequestResult) {
+    match self {
+      RequestResponder::Channel(tx) => {
+        let _ = tx.send(result);
+      }
+      RequestResponder::Oneshot(tx) => {
+        let _ = tx.send(result);
+      }
+    }
+  }
+}
 
 #[derive(Debug)]
 pub struct RunRequestMessage {
   pub request: Box<dyn Request>,
+  /// `request.id()`, computed once by the sender because hashing a request can be expensive
+  pub request_id: RequestId,
   pub parent_request_id: Option<u64>,
-  pub response_tx: Option<RequestResultSender>,
+  pub response_tx: Option<RequestResponder>,
 }
 
 type RunRequestFn = Box<dyn Fn(RunRequestMessage) + Send + Sync>;
@@ -81,21 +104,13 @@ pub type ReportFn = Arc<dyn Fn(atlaspack_core::build_progress::BuildProgressEven
 
 /// A future that represents an executing request
 pub struct ExecuteRequestFuture {
-  queue_result: anyhow::Result<()>,
-  receiver: oneshot::Receiver<AsyncRequestResult>,
-  _bridge_task: tokio::task::JoinHandle<()>,
+  receiver: oneshot::Receiver<ChannelRequestResult>,
 }
 
 impl Future for ExecuteRequestFuture {
   type Output = anyhow::Result<(Arc<RequestResult>, RequestId, bool)>;
 
   fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    // First check if queueing failed
-    if let Err(e) = &self.queue_result {
-      return Poll::Ready(Err(anyhow::anyhow!("Failed to queue request: {}", e)));
-    }
-
-    // Poll the oneshot receiver
     match Pin::new(&mut self.receiver).poll(cx) {
       Poll::Ready(Ok(result)) => Poll::Ready(result),
       Poll::Ready(Err(_)) => Poll::Ready(Err(anyhow::anyhow!("Request was cancelled or failed"))),
@@ -194,34 +209,45 @@ impl RunRequestContext {
     request: impl Request,
     tx: RequestResultSender,
   ) -> anyhow::Result<()> {
-    let request: Box<dyn Request> = Box::new(request);
+    let request_id = request.id();
+    self.queue_request_with_id(request, request_id, tx)
+  }
+
+  /// Like [`RunRequestContext::queue_request`], for callers that already computed `request.id()`.
+  pub(crate) fn queue_request_with_id(
+    &mut self,
+    request: impl Request,
+    request_id: RequestId,
+    tx: RequestResultSender,
+  ) -> anyhow::Result<()> {
+    debug_assert_eq!(request_id, request.id());
+    self.send_request(Box::new(request), request_id, RequestResponder::Channel(tx));
+    Ok(())
+  }
+
+  fn send_request(
+    &mut self,
+    request: Box<dyn Request>,
+    request_id: RequestId,
+    response_tx: RequestResponder,
+  ) {
     let message = RunRequestMessage {
       request,
-      response_tx: Some(tx),
+      request_id,
+      response_tx: Some(response_tx),
       parent_request_id: self.parent_request_id,
     };
     (*self.run_request_fn)(message);
-    Ok(())
   }
 
   /// Execute a child request and return a future that resolves to its result.
   /// This is an async version of queue_request that doesn't require managing channels manually.
   pub fn execute_request(&mut self, request: impl Request) -> ExecuteRequestFuture {
     let (tx, rx) = oneshot::channel();
+    let request_id = request.id();
+    self.send_request(Box::new(request), request_id, RequestResponder::Oneshot(tx));
 
-    // Create a wrapper sender that forwards to the oneshot channel
-    let (sync_tx, sync_rx) = std::sync::mpsc::channel();
-    let queue_result = self.queue_request(request, sync_tx);
-
-    ExecuteRequestFuture {
-      queue_result,
-      receiver: rx,
-      _bridge_task: tokio::spawn(async move {
-        if let Ok(Ok(msg)) = tokio::task::spawn_blocking(move || sync_rx.recv()).await {
-          let _ = tx.send(msg);
-        }
-      }),
-    }
+    ExecuteRequestFuture { receiver: rx }
   }
 
   pub fn file_system(&self) -> &FileSystemRef {
@@ -241,10 +267,32 @@ impl RunRequestContext {
 pub type RunRequestError = anyhow::Error;
 pub type RequestId = u64;
 
+/// Hasher for request IDs.
+///
+/// Requests such as `PathRequest` hash deep structures made of many small fields. Feeding those to
+/// a streaming xxh3 state one at a time is far slower than buffering the bytes and hashing them in
+/// one pass. One-shot xxh3 over the same bytes gives the same result as the streaming
+/// [`atlaspack_core::hash::IdentifierHasher`], so request IDs keep their values.
+struct RequestIdHasher {
+  buffer: Vec<u8>,
+}
+
+impl Hasher for RequestIdHasher {
+  fn write(&mut self, bytes: &[u8]) {
+    self.buffer.extend_from_slice(bytes);
+  }
+
+  fn finish(&self) -> u64 {
+    xxhash_rust::xxh3::xxh3_64(&self.buffer)
+  }
+}
+
 #[async_trait]
 pub trait Request: DynHash + Send + Sync + Debug + 'static {
   fn id(&self) -> RequestId {
-    let mut hasher = atlaspack_core::hash::IdentifierHasher::default();
+    let mut hasher = RequestIdHasher {
+      buffer: Vec::with_capacity(1024),
+    };
     std::any::type_name::<Self>().hash(&mut hasher);
     self.dyn_hash(&mut hasher);
     hasher.finish()
@@ -270,4 +318,65 @@ dyn_hash::hash_trait_object!(Request);
 pub struct ResultAndInvalidations {
   pub result: RequestResult,
   pub invalidations: Vec<Invalidation>,
+}
+
+#[cfg(test)]
+mod tests {
+  use pretty_assertions::assert_eq;
+
+  use super::*;
+
+  #[derive(Debug, Hash)]
+  struct NestedRequest {
+    specifier: String,
+    resolve_from: Option<PathBuf>,
+    conditions: Vec<(String, u64)>,
+    priority: u8,
+  }
+
+  #[async_trait]
+  impl Request for NestedRequest {
+    async fn run(
+      &self,
+      _request_context: RunRequestContext,
+    ) -> Result<ResultAndInvalidations, RunRequestError> {
+      unreachable!()
+    }
+  }
+
+  fn streaming_id<R: Request + Hash>(request: &R) -> RequestId {
+    let mut hasher = atlaspack_core::hash::IdentifierHasher::default();
+    std::any::type_name::<R>().hash(&mut hasher);
+    request.hash(&mut hasher);
+    hasher.finish()
+  }
+
+  #[test]
+  fn request_id_matches_streaming_identifier_hash() {
+    let requests = [
+      NestedRequest {
+        specifier: String::new(),
+        resolve_from: None,
+        conditions: Vec::new(),
+        priority: 0,
+      },
+      NestedRequest {
+        specifier: "./library".into(),
+        resolve_from: Some(PathBuf::from("/project/src/index.ts")),
+        conditions: (0..200).map(|i| (format!("condition-{i}"), i)).collect(),
+        priority: 2,
+      },
+    ];
+
+    let ids: Vec<(RequestId, RequestId)> = requests
+      .iter()
+      .map(|request| (request.id(), streaming_id(request)))
+      .collect();
+    let expected: Vec<(RequestId, RequestId)> = ids
+      .iter()
+      .map(|(_, streaming)| (*streaming, *streaming))
+      .collect();
+
+    assert_eq!(ids, expected);
+  }
 }

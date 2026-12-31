@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
 
 use atlaspack_core::database::DatabaseRef;
 use atlaspack_core::types::Invalidation;
@@ -17,13 +16,15 @@ use petgraph::Direction;
 use petgraph::visit::Dfs;
 use petgraph::visit::EdgeRef;
 use petgraph::visit::Reversed;
+use rustc_hash::FxHashMap;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::AtlaspackError;
 use crate::WatchEvent;
 use crate::WatchEvents;
 use crate::plugins::PluginsRef;
 use crate::request_tracker::CacheRef;
-use crate::request_tracker::RequestResultSender;
+use crate::request_tracker::RequestResponder;
 use crate::requests::RequestResult;
 
 use super::Request;
@@ -54,7 +55,7 @@ pub struct RequestTracker {
   options: Arc<AtlaspackOptions>,
   plugins: PluginsRef,
   project_root: PathBuf,
-  request_index: HashMap<u64, NodeIndex>,
+  request_index: FxHashMap<u64, NodeIndex>,
   invalidations: HashMap<PathBuf, NodeIndex>,
   invalid_nodes: HashSet<NodeIndex>,
   pub cache: CacheRef,
@@ -84,7 +85,7 @@ impl RequestTracker {
       graph,
       plugins,
       project_root,
-      request_index: HashMap::new(),
+      request_index: FxHashMap::default(),
       invalidations: HashMap::new(),
       invalid_nodes: HashSet::new(),
       options,
@@ -108,30 +109,31 @@ impl RequestTracker {
   /// run the blocking loop with `tokio::task::spawn_blocking`, as the asset graph request does.
   pub async fn run_request(&mut self, request: impl Request) -> anyhow::Result<Arc<RequestResult>> {
     let request_id = request.id();
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, mut rx) = unbounded_channel();
     let tx2 = tx.clone();
     let _ = tx.send(RequestQueueMessage::RunRequest {
       tx: tx2,
       message: RunRequestMessage {
         request: Box::new(request),
+        request_id,
         parent_request_id: None,
         response_tx: None,
       },
     });
     drop(tx);
 
-    while let Ok(request_queue_message) = rx.recv() {
+    while let Some(request_queue_message) = rx.recv().await {
       match request_queue_message {
         RequestQueueMessage::RunRequest {
           message:
             RunRequestMessage {
               request,
+              request_id,
               parent_request_id,
               response_tx,
             },
           tx,
         } => {
-          let request_id = request.id();
           let request_type = request.request_type();
           tracing::trace!(?request_id, ?parent_request_id, request_type, "Run request");
 
@@ -140,7 +142,7 @@ impl RequestTracker {
 
             // Cached request
             if let Some(response_tx) = response_tx {
-              let _ = response_tx.send(Ok((previous_result, request_id, true)));
+              response_tx.send(Ok((previous_result, request_id, true)));
             }
             continue;
           }
@@ -191,7 +193,7 @@ impl RequestTracker {
           self.link_request_to_parent(request_id, parent_request_id)?;
 
           if let Some(response_tx) = response_tx {
-            let _ = response_tx.send(result.map(|result| (result, request_id, false)));
+            response_tx.send(result.map(|result| (result, request_id, false)));
           }
         }
       }
@@ -293,10 +295,14 @@ impl RequestTracker {
         for invalidation in invalidations.iter() {
           match invalidation {
             Invalidation::FileChange(file_path) => {
-              let invalidation_node = self
-                .invalidations
-                .entry(file_path.clone())
-                .or_insert_with(|| self.graph.add_node(RequestNode::FileInvalidation));
+              let invalidation_node = match self.invalidations.get(file_path) {
+                Some(node) => *node,
+                None => {
+                  let node = self.graph.add_node(RequestNode::FileInvalidation);
+                  self.invalidations.insert(file_path.clone(), node);
+                  node
+                }
+              };
 
               tracing::trace!(
                 "Add {:?} as invalidation for {:?}",
@@ -307,7 +313,7 @@ impl RequestTracker {
               );
               self.graph.add_edge(
                 *node_index,
-                *invalidation_node,
+                invalidation_node,
                 RequestEdgeType::FileChangeInvalidation,
               );
             }
@@ -350,19 +356,29 @@ impl RequestTracker {
       return Err(diagnostic_error!("Impossible error"));
     };
 
-    if let Some(parent_request_id) = parent_request_hash {
-      let parent_node_index = self
+    let node_index = *node_index;
+    let parent_node_index = match parent_request_hash {
+      Some(parent_request_id) => *self
         .request_index
         .get(&parent_request_id)
-        .ok_or_else(|| diagnostic_error!("Failed to find requests"))?;
+        .ok_or_else(|| diagnostic_error!("Failed to find requests"))?,
+      None => NodeIndex::new(0),
+    };
 
+    // Requests that hit the cache are linked again on every run. Scan the child's incoming edges
+    // rather than using `update_edge`, which scans the parent's outgoing edges and is quadratic
+    // for parents with many sub-requests such as the asset graph request.
+    let already_linked = self
+      .graph
+      .edges_directed(node_index, Direction::Incoming)
+      .any(|edge| {
+        edge.source() == parent_node_index && matches!(edge.weight(), RequestEdgeType::SubRequest)
+      });
+
+    if !already_linked {
       self
         .graph
-        .add_edge(*parent_node_index, *node_index, RequestEdgeType::SubRequest);
-    } else {
-      self
-        .graph
-        .add_edge(NodeIndex::new(0), *node_index, RequestEdgeType::SubRequest);
+        .add_edge(parent_node_index, node_index, RequestEdgeType::SubRequest);
     }
     Ok(())
   }
@@ -455,13 +471,13 @@ impl RequestTracker {
 #[allow(clippy::large_enum_variant)]
 enum RequestQueueMessage {
   RunRequest {
-    tx: Sender<RequestQueueMessage>,
+    tx: UnboundedSender<RequestQueueMessage>,
     message: RunRequestMessage,
   },
   RequestResult {
     request_id: RequestId,
     parent_request_id: Option<RequestId>,
     result: Result<ResultAndInvalidations, RunRequestError>,
-    response_tx: Option<RequestResultSender>,
+    response_tx: Option<RequestResponder>,
   },
 }

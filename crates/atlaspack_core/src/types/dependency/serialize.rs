@@ -10,12 +10,24 @@ impl Serialize for Dependency {
   where
     S: Serializer,
   {
+    self.serialize_with_env(serializer, &self.env)
+  }
+}
+
+impl Dependency {
+  /// Serializes the dependency with `env` written in place of the dependency's environment,
+  /// e.g. an index into a table of environments shared across many dependencies.
+  pub fn serialize_with_env<S, E>(&self, serializer: S, env: &E) -> Result<S::Ok, S::Error>
+  where
+    S: Serializer,
+    E: Serialize + ?Sized,
+  {
     let mut state = serializer.serialize_struct("Dependency", 25)?;
 
     // Core fields
     state.serialize_field("id", &self.id)?;
     state.serialize_field("bundleBehavior", &self.bundle_behavior)?;
-    state.serialize_field("env", &self.env)?;
+    state.serialize_field("env", env)?;
     state.serialize_field("specifier", &self.specifier)?;
     state.serialize_field("specifierType", &self.specifier_type)?;
     state.serialize_field("priority", &self.priority)?;
@@ -340,6 +352,30 @@ mod tests {
 
     // Assert the entire struct matches
     assert_eq!(dependency, deserialized);
+  }
+
+  #[test]
+  fn test_dependency_serialize_with_env_replaces_only_env() {
+    let dependency = Dependency {
+      id: "env_index_dep".to_string(),
+      env: Arc::new(Environment::default()),
+      specifier: "./env.js".to_string(),
+      specifier_type: SpecifierType::Esm,
+      priority: Priority::Sync,
+      source_path: Some(PathBuf::from("index.js")),
+      ..Default::default()
+    };
+
+    let mut expected = serde_json::to_value(&dependency).unwrap();
+    expected["env"] = serde_json::json!(5);
+
+    let mut serialized = Vec::new();
+    dependency
+      .serialize_with_env(&mut serde_json::Serializer::new(&mut serialized), &5)
+      .unwrap();
+    let serialized: serde_json::Value = serde_json::from_slice(&serialized).unwrap();
+
+    assert_eq!(expected, serialized);
   }
 
   #[test]

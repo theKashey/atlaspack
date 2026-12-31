@@ -26,12 +26,24 @@ impl Serialize for Asset {
   where
     S: Serializer,
   {
+    self.serialize_with_env(serializer, &self.env)
+  }
+}
+
+impl Asset {
+  /// Serializes the asset with `env` written in place of the asset's environment,
+  /// e.g. an index into a table of environments shared across many assets.
+  pub fn serialize_with_env<S, E>(&self, serializer: S, env: &E) -> Result<S::Ok, S::Error>
+  where
+    S: Serializer,
+    E: Serialize + ?Sized,
+  {
     let mut state = serializer.serialize_struct("Asset", 5)?;
     state.serialize_field("bundleBehavior", &self.bundle_behavior)?;
     state.serialize_field("configKeyPath", &self.config_key_path)?;
     state.serialize_field("configPath", &self.config_path)?;
     state.serialize_field("contentKey", &self.content_key)?;
-    state.serialize_field("env", &self.env)?;
+    state.serialize_field("env", env)?;
     state.serialize_field("filePath", &self.file_path)?;
     state.serialize_field("id", &self.id)?;
     state.serialize_field("isBundleSplittable", &self.is_bundle_splittable)?;
@@ -258,6 +270,29 @@ mod tests {
 
     // Compare fields that survive serialization/deserialization
     assert_eq!(asset, deserialized);
+  }
+
+  #[test]
+  fn test_asset_serialize_with_env_replaces_only_env() {
+    let asset = Asset {
+      id: "env_index_asset".to_string(),
+      file_path: PathBuf::from("/test/env.js"),
+      file_type: FileType::Js,
+      env: Arc::new(Environment::default()),
+      unique_key: Some("env_unique".to_string()),
+      ..Asset::default()
+    };
+
+    let mut expected = serde_json::to_value(&asset).unwrap();
+    expected["env"] = serde_json::json!(3);
+
+    let mut serialized = Vec::new();
+    asset
+      .serialize_with_env(&mut serde_json::Serializer::new(&mut serialized), &3)
+      .unwrap();
+    let serialized: serde_json::Value = serde_json::from_slice(&serialized).unwrap();
+
+    assert_eq!(expected, serialized);
   }
 
   #[test]

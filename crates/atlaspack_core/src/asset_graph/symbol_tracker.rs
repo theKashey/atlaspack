@@ -1,5 +1,6 @@
 use anyhow::anyhow;
 use serde::Serialize;
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -160,12 +161,12 @@ impl SymbolTracker {
     &mut self,
     asset_graph: &AssetGraph,
     asset: &Arc<Asset>,
-    dependencies: &[Dependency],
+    dependencies: &[impl Borrow<Dependency>],
   ) -> anyhow::Result<Vec<DependencyId>> {
     let incoming_requested_symbols = self.get_incoming_requested_symbols(asset_graph, asset);
 
     for dep in dependencies {
-      self.track_dependency_symbols(asset, &incoming_requested_symbols, dep)?;
+      self.track_dependency_symbols(asset, &incoming_requested_symbols, dep.borrow())?;
     }
 
     self.satisfy_provided_symbols(asset_graph, asset)?;
@@ -548,11 +549,12 @@ impl SymbolTracker {
     &self,
     asset_graph: &AssetGraph,
     _asset: &Arc<Asset>,
-    dependencies: &[Dependency],
+    dependencies: &[impl Borrow<Dependency>],
   ) -> anyhow::Result<Vec<DependencyId>> {
     let mut undeferred = Vec::new();
 
     for dep in dependencies {
+      let dep = dep.borrow();
       if !self.has_requested_symbols(&dep.id) {
         continue;
       }
@@ -1244,10 +1246,12 @@ mod tests {
     tracker
       .track_symbols(&graph, &entry_asset, &[dep_a])
       .unwrap();
-    tracker.track_symbols(&graph, &asset_a, &[]).unwrap();
+    tracker
+      .track_symbols(&graph, &asset_a, &[] as &[Dependency])
+      .unwrap();
 
     // Processing the same asset again should be idempotent (same location)
-    let result = tracker.track_symbols(&graph, &asset_a, &[]);
+    let result = tracker.track_symbols(&graph, &asset_a, &[] as &[Dependency]);
     assert!(
       result.is_ok(),
       "Re-processing the same asset should be idempotent, but got: {:?}",
@@ -1289,10 +1293,12 @@ mod tests {
       .track_symbols(&graph, &entry_asset, &[dep_a])
       .unwrap();
     // First asset satisfies the requirement
-    tracker.track_symbols(&graph, &asset_a, &[]).unwrap();
+    tracker
+      .track_symbols(&graph, &asset_a, &[] as &[Dependency])
+      .unwrap();
 
     // Second, different asset tries to satisfy the same requirement — conflict!
-    let result = tracker.track_symbols(&graph, &asset_b, &[]);
+    let result = tracker.track_symbols(&graph, &asset_b, &[] as &[Dependency]);
     assert!(
       result.is_err(),
       "Conflicting symbol resolution should error"
@@ -1500,10 +1506,14 @@ mod tests {
       .track_symbols(&graph, &right, std::slice::from_ref(&dep_right_shared))
       .unwrap();
     // First call: shared.js processed via left path
-    tracker.track_symbols(&graph, &shared, &[]).unwrap();
+    tracker
+      .track_symbols(&graph, &shared, &[] as &[Dependency])
+      .unwrap();
     // Second call: replicate_existing_edges triggers track_symbols again for shared.js
     // This simulates what happens when the right path connects to the already-processed shared.js
-    tracker.track_symbols(&graph, &shared, &[]).unwrap();
+    tracker
+      .track_symbols(&graph, &shared, &[] as &[Dependency])
+      .unwrap();
 
     // Should still resolve correctly
     let ctx = SymbolTrackerTestCtx {
