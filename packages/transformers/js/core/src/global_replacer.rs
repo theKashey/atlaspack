@@ -82,7 +82,7 @@ impl VisitMut for GlobalReplacer<'_> {
 
     let unresolved_mark = self.unresolved_mark;
     let attribution_span = id.span;
-    match id.sym.to_string().as_str() {
+    match &*id.sym {
       "process" => {
         if self.update_binding(id, |_| {
           Call(create_require(

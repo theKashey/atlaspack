@@ -55,4 +55,9 @@ tracing-test = { workspace = true }
 glob-match = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 tempfile = { workspace = true }
+
+[[bench]]
+name = "transform_benchmark"
+harness = false
