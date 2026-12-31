@@ -514,3 +514,75 @@ pub fn error_buffer_to_diagnostics(
     })
     .collect()
 }
+
+#[cfg(test)]
+mod tests {
+  use atlaspack_swc_runner::test_utils::{RunVisitResult, run_test_visit_const};
+  use pretty_assertions::assert_eq;
+  use swc_core::ecma::ast::{Expr, ExprStmt};
+  use swc_core::ecma::visit::Visit;
+
+  use super::*;
+
+  struct MatchMemberExprVisitor {
+    idents: &'static [&'static str],
+    unresolved_mark: Mark,
+    results: Vec<bool>,
+  }
+
+  impl Visit for MatchMemberExprVisitor {
+    fn visit_expr_stmt(&mut self, node: &ExprStmt) {
+      if let Expr::Member(member) = &*node.expr {
+        self
+          .results
+          .push(match_member_expr(member, self.idents, self.unresolved_mark));
+      }
+    }
+  }
+
+  fn run(code: &str, idents: &'static [&'static str]) -> Vec<bool> {
+    let RunVisitResult { visitor, .. } =
+      run_test_visit_const(code, |context| MatchMemberExprVisitor {
+        idents,
+        unresolved_mark: context.unresolved_mark,
+        results: vec![],
+      });
+    visitor.results
+  }
+
+  #[test]
+  fn test_match_member_expr_matches_static_member_chains() {
+    assert_eq!(
+      run(
+        "module.exports; module['exports']; module.exports.foo; foo.exports; module.require;",
+        &["module", "exports"],
+      ),
+      vec![true, true, false, false, false]
+    );
+  }
+
+  #[test]
+  fn test_match_member_expr_matches_longer_chains() {
+    assert_eq!(
+      run(
+        "navigator.serviceWorker.register; serviceWorker.register; navigator.serviceWorker.unregister;",
+        &["navigator", "serviceWorker", "register"],
+      ),
+      vec![true, false, false]
+    );
+  }
+
+  #[test]
+  fn test_match_member_expr_ignores_bound_identifiers() {
+    assert_eq!(
+      run("const module = {}; module.exports;", &["module", "exports"],),
+      vec![false]
+    );
+  }
+
+  #[test]
+  fn test_match_member_expr_requires_at_least_two_idents() {
+    assert_eq!(run("module.exports;", &["exports"]), vec![false]);
+    assert_eq!(run("module.exports;", &[]), vec![false]);
+  }
+}

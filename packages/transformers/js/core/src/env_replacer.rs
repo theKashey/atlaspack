@@ -704,4 +704,44 @@ mod tests {
     assert_eq!(used_env, HashSet::new());
     assert_eq!(diagnostics, vec![]);
   }
+
+  #[test]
+  fn test_replace_env_in_nested_var_decls() {
+    let mut env: BTreeMap<Atom, Atom> = BTreeMap::new();
+    let mut used_env = HashSet::new();
+    let mut diagnostics = Vec::new();
+
+    env.insert("A".into(), "a".into());
+    env.insert("B".into(), "b".into());
+
+    let RunVisitResult { output_code, .. } = run_test_visit(
+      r#"
+        const before = 1, { A } = process.env, getB = () => {
+          const { B: b } = process.env, c = process.env.A;
+          return b + c;
+        }, after = 2;
+      "#,
+      |run_test_context: RunTestContext| {
+        make_env_replacer(run_test_context, &env, &mut used_env, &mut diagnostics)
+      },
+    );
+
+    assert_eq!(
+      output_code,
+      indoc! {r#"
+        const before = 1, A = "a", getB = ()=>{
+            const b = "b", c = "a";
+            return b + c;
+        }, after = 2;
+      "#}
+    );
+    assert_eq!(
+      used_env,
+      ["A", "B"]
+        .iter()
+        .map(|s| (*s).into())
+        .collect::<HashSet<Atom>>()
+    );
+    assert_eq!(diagnostics, vec![]);
+  }
 }
