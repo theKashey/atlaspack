@@ -431,6 +431,15 @@ impl PackageJson {
     Ok(ExportsResolution::None)
   }
 
+  /// Whether `resolve_aliases` could return a value for any specifier with these fields.
+  pub fn has_aliases(&self, fields: Fields) -> bool {
+    (fields.contains(Fields::SOURCE)
+      && matches!(&self.source, SourceField::Map(map) if !map.is_empty()))
+      || (fields.contains(Fields::ALIAS) && !self.alias.is_empty())
+      || (fields.contains(Fields::BROWSER)
+        && matches!(&self.browser, BrowserField::Map(map) if !map.is_empty()))
+  }
+
   pub fn resolve_aliases(
     &self,
     specifier: &Specifier,

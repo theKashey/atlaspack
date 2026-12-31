@@ -302,7 +302,33 @@ impl<'a> Resolver<'a> {
     filename: &str,
     invalidations: &Invalidations,
   ) -> Option<PathBuf> {
-    let mut first = true;
+    // The nearest package.json is looked up several times per resolution, and the same searches
+    // repeat for every file in a directory, so they are memoized.
+    let memo = self.cache.ancestor_files(filename, &self.project_root);
+    let result = match memo.and_then(|memo| memo.get(from.as_os_str())) {
+      Some(result) => result,
+      None => {
+        let result = self.search_ancestors(from, filename);
+        if let Some(memo) = memo {
+          memo.insert(from.as_os_str().to_os_string(), result.clone());
+        }
+        result
+      }
+    };
+
+    if result.missing_from_start {
+      invalidations.invalidate_on_file_create_above(filename, from);
+    }
+    if let Some(file) = &result.file {
+      invalidations.invalidate_on_file_change(file);
+    }
+
+    result.file
+  }
+
+  fn search_ancestors(&self, from: &Path, filename: &str) -> cache::AncestorFile {
+    let mut missing_from_start = false;
+    let mut file = PathBuf::new();
     for dir in from.ancestors() {
       if let Some(filename) = dir.file_name()
         && filename == "node_modules"
@@ -310,24 +336,27 @@ impl<'a> Resolver<'a> {
         break;
       }
 
-      let file = dir.join(filename);
+      file.as_mut_os_string().clear();
+      file.push(dir);
+      file.push(filename);
       if self.cache.is_file(&file) {
-        invalidations.invalidate_on_file_change(&file);
-        return Some(file);
+        return cache::AncestorFile {
+          file: Some(file),
+          missing_from_start,
+        };
       }
 
       if dir == self.project_root {
         break;
       }
 
-      if first {
-        invalidations.invalidate_on_file_create_above(filename, from);
-      }
-
-      first = false;
+      missing_from_start = true;
     }
 
-    None
+    cache::AncestorFile {
+      file: None,
+      missing_from_start,
+    }
   }
 }
 
@@ -473,6 +502,14 @@ impl<'a> ResolveRequest<'a> {
       },
       None => Ok(None),
     }
+  }
+
+  fn may_have_aliases(&self, package: &PackageJson, fields: Fields) -> bool {
+    package.has_aliases(fields)
+      || self
+        .resolver
+        .extra_aliases
+        .is_some_and(|extra_aliases| !extra_aliases.is_empty())
   }
 
   fn root_package(&self) -> Result<Option<Arc<PackageJson>>, ResolverError> {
@@ -668,6 +705,7 @@ impl<'a> ResolveRequest<'a> {
         self.from.parent().unwrap_or(self.from),
       );
 
+      let mut package_dir = PathBuf::new();
       for dir in self.from.ancestors() {
         // Skip over node_modules directories
         if let Some(filename) = dir.file_name()
@@ -676,7 +714,10 @@ impl<'a> ResolveRequest<'a> {
           continue;
         }
 
-        let package_dir = dir.join("node_modules").join(module);
+        package_dir.as_mut_os_string().clear();
+        package_dir.push(dir);
+        package_dir.push("node_modules");
+        package_dir.push(module);
         if self.resolver.cache.is_dir(&package_dir) {
           return self.resolve_package(package_dir, module, subpath);
         }
@@ -1032,13 +1073,14 @@ impl<'a> ResolveRequest<'a> {
   ) -> Result<Option<Resolution>, ResolverError> {
     // TypeScript supports a moduleSuffixes option in tsconfig.json which allows suffixes
     // such as ".ios" to be appended just before the last extension.
-    let mut module_suffixes = vec![String::from("")];
-
-    if let Some(tsconfig) = self.tsconfig_read()?
-      && let Some(module_suffixs) = tsconfig.module_suffixes.as_ref()
-    {
-      module_suffixes = module_suffixs.as_ref().clone()
+    const NO_SUFFIXES: &[String] = &[String::new()];
+    let module_suffixes = match self.tsconfig_read()? {
+      Some(tsconfig) => tsconfig.module_suffixes.clone(),
+      None => None,
     };
+    let module_suffixes = module_suffixes
+      .as_deref()
+      .map_or(NO_SUFFIXES, |suffixes| suffixes.as_slice());
 
     for suffix in module_suffixes {
       let mut p = if !suffix.is_empty() {
@@ -1071,7 +1113,9 @@ impl<'a> ResolveRequest<'a> {
 
       if !ext.is_empty() {
         // Append the extension.
-        let mut s = p.into_owned().into_os_string();
+        let base = p.as_os_str();
+        let mut s = std::ffi::OsString::with_capacity(base.len() + 1 + ext.len());
+        s.push(base);
         s.push(".");
         s.push(ext);
         p = Cow::Owned(PathBuf::from(s));
@@ -1094,6 +1138,7 @@ impl<'a> ResolveRequest<'a> {
     if self.resolver.flags.contains(Flags::ALIASES) {
       // Check the project root package.json first.
       if let Some(package) = self.root_package()?
+        && self.may_have_aliases(&package, Fields::ALIAS)
         && let Ok(s) = path.strip_prefix(package.path.parent().unwrap())
       {
         let specifier = Specifier::Relative(s.to_path_buf());
@@ -1103,14 +1148,15 @@ impl<'a> ResolveRequest<'a> {
       }
 
       // Next try the local package.json.
+      let mut fields = Fields::ALIAS;
+      if self.resolver.entries.contains(Fields::BROWSER) {
+        fields |= Fields::BROWSER;
+      }
       if let Some(package) = package
+        && self.may_have_aliases(package, fields)
         && let Ok(s) = path.strip_prefix(package.path.parent().unwrap())
       {
         let specifier = Specifier::Relative(s.to_path_buf());
-        let mut fields = Fields::ALIAS;
-        if self.resolver.entries.contains(Fields::BROWSER) {
-          fields |= Fields::BROWSER;
-        }
         if let Some(res) = self.resolve_aliases(package, &specifier, fields)? {
           return Ok(Some(res));
         }
@@ -1455,6 +1501,125 @@ mod tests {
         .collect::<HashSet<_>>(),
       HashSet::from([root().join("package.json"), root().join("tsconfig.json")])
     );
+  }
+
+  #[test]
+  fn memoized_lookups_match_unmemoized_lookups() {
+    let cases = [
+      ("./a.cjs", "ts-extensions/index.ts"),
+      ("./a.js", "ts-extensions/index.js"),
+      ("./a.js", "ts-extensions/index.ts"),
+      ("./a.jsx", "ts-extensions/index.ts"),
+      ("aliasedabsolute", "foo.js"),
+      ("aliasedabsolute/test.js", "foo.js"),
+      ("aliased/bar", "node_modules/package-alias/foo.js"),
+      ("aliased-extra", "node_modules/aliased-circular/foo.js"),
+      ("aliased-file", "node_modules/package-alias/foo.js"),
+      ("aliasedfolder/test.js", "foo.js"),
+      ("aliased", "node_modules/package-alias/foo.js"),
+      ("./a.mjs", "ts-extensions/index.ts"),
+      ("./a", "tsconfig/suffixes/index.ts"),
+      ("./a.ts", "tsconfig/suffixes/index.ts"),
+      ("/bar", "node_modules/foo/index.js"),
+      ("~/bar", "node_modules/foo/nested/baz.js"),
+      ("./bar", "tsconfig/extends-node-module/index.js"),
+      ("./baz", "node_modules/foo/bar.js"),
+      ("/baz", "node_modules/foo/bar.js"),
+      ("~/baz", "node_modules/foo/bar.js"),
+      ("./b.js", "ts-extensions/index.ts"),
+      ("./b", "tsconfig/suffixes/index.ts"),
+      ("./b.ts", "tsconfig/suffixes/index.ts"),
+      ("./c.js", "ts-extensions/index.ts"),
+      ("./c", "tsconfig/suffixes/index.ts"),
+      ("./c.ts", "tsconfig/suffixes/index.ts"),
+      (
+        "duplicate/index.js",
+        "node_modules/duplicate-tester-2/index.js",
+      ),
+      ("duplicate/main", "node_modules/duplicate-tester-2/index.js"),
+      ("duplicate", "node_modules/duplicate-tester-2/index.js"),
+      ("//example.com/foo.png", "foo.js"),
+      ("fallback-alias", "node_modules/package-alias/index.js"),
+      ("file:///bar", "nested/test.js"),
+      ("./foo", "node_modules/package-alias/browser.js"),
+      ("./foo", "node_modules/package-browser-alias/browser.js"),
+      ("#foo", "node_modules/package-exports/main.mjs"),
+      ("./foo", "priority/index.js"),
+      ("foo", "tsconfig/exports/index.js"),
+      ("foo", "tsconfig/extends-extension/index.js"),
+      ("foo", "tsconfig/field/index.js"),
+      ("foo", "tsconfig/index/index.js"),
+      ("foo", "tsconfig/trailing-comma/index.js"),
+      ("foo/with%20space.mjs", "foo.js"),
+      ("foo/with space.mjs", "foo.js"),
+      ("graphql/error/some-error", "foo.js"),
+      ("http://example.com/foo.png", "foo.js"),
+      ("#internal", "node_modules/package-exports/main.mjs"),
+      ("./lib/test", "node_modules/package-alias-glob/browser.js"),
+      ("./lib/test", "node_modules/package-alias-glob/index.js"),
+      ("./nested", "node_modules/package-browser-alias/browser.js"),
+      ("node:fs/promises", "foo.js"),
+      ("nonexistent-alias", "foo.js"),
+      ("package-alias-exclude", "foo.js"),
+      ("package-alias/foo", "foo.js"),
+      ("package-browser-alias/foo", "foo.js"),
+      ("package-browser-alias", "foo.js"),
+      ("package-browser-exclude", "foo.js"),
+      ("package-browser", "foo.js"),
+      ("package-exports/extensionless-features/test.mjs", "foo.js"),
+      ("package-exports/extensionless-features/test", "foo.js"),
+      ("package-exports/features/test", "foo.js"),
+      ("package-exports/foo", "foo.js"),
+      ("package-exports/foo", "node_modules/package-exports/foo.js"),
+      ("package-exports/internal.mjs", "foo.js"),
+      ("package-exports/internal", "foo.js"),
+      ("package-exports/invalid", "foo.js"),
+      ("package-exports", "foo.js"),
+      ("package-exports", "node_modules/package-exports/foo.js"),
+      ("package-exports/space", "foo.js"),
+      ("package-exports/with space", "foo.js"),
+      ("package-fallback", "foo.js"),
+      ("package-main-directory", "foo.js"),
+      ("package-module-es2019", "foo.js"),
+      ("@scope/pkg?foo=2", "foo.js"),
+      ("@scope/pkg/foo/bar", "foo.js"),
+      ("something", "node_modules/package-alias/foo.js"),
+      ("ts-path", "nested/index.js"),
+      ("ts-path", "node_modules/tsconfig-not-used/index.js"),
+      ("zlib", "tsconfig/builtins/thing.js"),
+    ];
+    // The tsconfig cache does not replay invalidations from resolving "extends", so the reference
+    // also shares one cache, just without the memoized lookups.
+    let shared = test_resolver();
+    let reference = Resolver::atlaspack(
+      root().into(),
+      CacheCow::Owned(Cache::without_memoization(Arc::new(OsFileSystem))),
+    );
+    for _ in 0..2 {
+      for (specifier, from) in cases {
+        for specifier_type in [SpecifierType::Esm, SpecifierType::Cjs] {
+          let from = root().join(from);
+          let expected = reference.resolve(specifier, &from, specifier_type);
+          let actual = shared.resolve(specifier, &from, specifier_type);
+          let context = format!("{specifier} from {} ({specifier_type:?})", from.display());
+          assert_eq!(
+            format!("{:?}", actual.result),
+            format!("{:?}", expected.result),
+            "{context}"
+          );
+          assert_eq!(
+            *actual.invalidations.invalidate_on_file_create.read(),
+            *expected.invalidations.invalidate_on_file_create.read(),
+            "{context}"
+          );
+          assert_eq!(
+            *actual.invalidations.invalidate_on_file_change.read(),
+            *expected.invalidations.invalidate_on_file_change.read(),
+            "{context}"
+          );
+        }
+      }
+    }
   }
 
   #[test]
