@@ -154,11 +154,9 @@ impl From<Infallible> for SourceMapError {
   }
 }
 
-impl From<CompositeSerializerError<Infallible, AllocScratchError, Infallible>> for SourceMapError {
+impl<S> From<CompositeSerializerError<S, AllocScratchError, Infallible>> for SourceMapError {
   #[inline]
-  fn from(
-    _err: CompositeSerializerError<Infallible, AllocScratchError, Infallible>,
-  ) -> SourceMapError {
+  fn from(_err: CompositeSerializerError<S, AllocScratchError, Infallible>) -> SourceMapError {
     SourceMapError::new(SourceMapErrorType::BufferError)
   }
 }

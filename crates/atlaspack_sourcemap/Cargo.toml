@@ -21,4 +21,9 @@ base64-simd = { workspace = true }
 data-url = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 pretty_assertions = { workspace = true }
+
+[[bench]]
+name = "sourcemap_benchmark"
+harness = false
