@@ -111,11 +111,9 @@ impl ResolverPlugin for RpcNodejsResolverPlugin {
       .run_resolver_resolve_fn
       .call_serde(RunResolverResolve {
         key: self.plugin_node.package_name.clone(),
-        #[allow(clippy::needless_borrow)]
-        dependency: (&*ctx.dependency).clone(),
-        #[allow(clippy::needless_borrow)]
-        specifier: (&*ctx.specifier).to_owned(),
-        pipeline: ctx.pipeline.clone(),
+        dependency: ctx.dependency,
+        specifier: ctx.specifier,
+        pipeline: ctx.pipeline,
       })
       .await
   }
@@ -125,7 +123,7 @@ impl ResolverPlugin for RpcNodejsResolverPlugin {
 #[serde(rename_all = "camelCase")]
 pub struct RunResolverResolve {
   pub key: String,
-  pub dependency: Dependency,
+  pub dependency: Arc<Dependency>,
   pub specifier: String,
   pub pipeline: Option<String>,
 }

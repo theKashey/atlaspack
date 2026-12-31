@@ -40,6 +40,9 @@ const CONFIG = Symbol.for('parcel-plugin-config');
 export class AtlaspackWorker {
   #resolvers: Map<string, ResolverState<any>>;
   #transformers: Map<string, TransformerState<any>>;
+  // Not cleared with the rest of the state, as Rust records which environments
+  // each worker has received for the lifetime of the worker.
+  #environments: Map<string, TransformerEnvironment> = new Map();
   #fs: FileSystem;
   #packageManager: NodePackageManager;
   #options: Options | undefined;
@@ -204,7 +207,11 @@ export class AtlaspackWorker {
   runTransformerTransform: JsCallable<
     [RunTransformerTransformOptions, Buffer, string | null | undefined],
     Promise<RunTransformerTransformResult>
-  > = jsCallable(async ({key, asset: innerAsset}, contents, map) => {
+  > = jsCallable(async ({key, asset: innerAsset, ...envRef}, contents, map) => {
+    // Must happen before the first await, as Rust records the environment as
+    // received by this worker once this call starts.
+    const napiEnv = this.#receiveEnvironment(envRef.envKey, envRef.env);
+
     const instance = this.#transformers.get(key);
     if (!instance) {
       throw new Error(`Transformer not found: ${key}`);
@@ -224,7 +231,7 @@ export class AtlaspackWorker {
       return Promise.resolve(resolvedPath);
     };
 
-    const env = new Environment(innerAsset.env);
+    const env = new Environment(napiEnv);
     let mutableAsset = new MutableAsset(
       innerAsset,
       // @ts-expect-error TS2345
@@ -362,7 +369,6 @@ export class AtlaspackWorker {
         bundleBehavior: bundleBehaviorMap.intoNullable(
           mutableAsset.bundleBehavior,
         ),
-        code: [],
         filePath: mutableAsset.filePath,
         isBundleSplittable: mutableAsset.isBundleSplittable,
         isSource: mutableAsset.isSource,
@@ -385,6 +391,20 @@ export class AtlaspackWorker {
       cacheBailouts.slice(0, 10),
     ];
   });
+
+  #receiveEnvironment(
+    envKey: string,
+    env: TransformerEnvironment | undefined,
+  ): TransformerEnvironment {
+    if (env != null) {
+      this.#environments.set(envKey, env);
+    }
+    const cachedEnv = this.#environments.get(envKey);
+    if (cachedEnv == null) {
+      throw new Error(`Environment not found: ${envKey}`);
+    }
+    return cachedEnv;
+  }
 
   get options() {
     if (this.#options == null) {
@@ -533,11 +553,17 @@ type RunResolverResolveResult = {
 
 type RunTransformerTransformOptions = {
   key: string;
+  envKey: string;
+  // Only sent the first time this worker receives `envKey`
   // @ts-expect-error TS2724
-  env: napi.Environment;
+  env?: napi.Environment;
   // @ts-expect-error TS2694
   asset: napi.Asset;
 };
+
+type TransformerEnvironment = NonNullable<
+  RunTransformerTransformOptions['env']
+>;
 
 type RunTransformerTransformResult = [
   // @ts-expect-error TS2694

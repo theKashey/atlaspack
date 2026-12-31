@@ -527,4 +527,73 @@ describe.v3('AtlaspackV3', function () {
       );
     });
   });
+
+  it('gives Node.js transformers the environment of each target', async () => {
+    const dir = join(__dirname, 'tmp', 'transformer-environments');
+    await inputFS.rimraf(dir);
+    await inputFS.mkdirp(dir);
+
+    await fsFixture(inputFS, dir)`
+      index.js:
+        import a from './a.js';
+        import b from './b.js';
+        export default [a, b];
+
+      a.js:
+        export default 'a';
+
+      b.js:
+        export default 'b';
+
+      .parcelrc:
+        {
+          "extends": "@atlaspack/config-default",
+          "transformers": {
+            "*.js": ["./env-transformer.js", "..."]
+          }
+        }
+
+      env-transformer.js:
+        const {Transformer} = require('@atlaspack/plugin');
+        module.exports = new Transformer({
+          async transform({asset}) {
+            let code = await asset.getCode();
+            asset.setCode(code + '\\nexport const envContext = "env:' + asset.env.context + '";');
+            return [asset];
+          }
+        });
+
+      yarn.lock:
+    `;
+
+    try {
+      let b = await bundle(join(dir, 'index.js'), {
+        inputFS,
+        featureFlags: {atlaspackV3: true},
+        defaultConfig: undefined,
+        targets: {
+          web: {context: 'browser', distDir: join(dir, 'dist', 'web')},
+          server: {context: 'node', distDir: join(dir, 'dist', 'server')},
+        },
+      });
+
+      let contexts = await Promise.all(
+        b.getBundles().map(async (bundle) => {
+          let code = await outputFS.readFile(bundle.filePath, 'utf8');
+          return {
+            target: bundle.target.name,
+            contexts: [...new Set(code.match(/env:\w+/g))],
+          };
+        }),
+      );
+      contexts.sort((a, b) => a.target.localeCompare(b.target));
+
+      assert.deepEqual(contexts, [
+        {target: 'server', contexts: ['env:node']},
+        {target: 'web', contexts: ['env:browser']},
+      ]);
+    } finally {
+      await inputFS.rimraf(dir);
+    }
+  });
 });
