@@ -5,7 +5,7 @@ use std::alloc::Layout;
 #[cfg(target_arch = "wasm32")]
 use std::alloc::alloc;
 
-#[cfg(all(windows, not(miri)))]
+#[cfg(all(any(windows, target_os = "linux"), not(miri)))]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

@@ -76,6 +76,10 @@ napi = { workspace = true, features = ["serde-json"] }
 [target.'cfg(windows)'.dependencies]
 mimalloc = { workspace = true }
 
+# local_dynamic_tls is required because the .node library is loaded with dlopen
+[target.'cfg(target_os = "linux")'.dependencies]
+mimalloc = { workspace = true, features = ["local_dynamic_tls"] }
+
 [dev-dependencies]
 indoc = { workspace = true }
 tempfile = { workspace = true }
