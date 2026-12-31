@@ -2254,19 +2254,23 @@ export default class BundleGraph {
     let found = false;
     let nonStaticDependency = false;
     let skipped = false;
-    let deps = this.getDependencies(asset).reverse();
+    let deps = this.getDependencies(asset);
     let potentialResults = [];
-    for (let dep of deps) {
+    for (let i = deps.length - 1; i >= 0; i--) {
+      let dep = deps[i];
       let depSymbols = dep.symbols;
       if (!depSymbols) {
         nonStaticDependency = true;
         continue;
       }
-      // If this is a re-export, find the original module.
-      let symbolLookup = new Map(
-        [...depSymbols].map(([key, val]: [any, any]) => [val.local, key]),
-      );
-      let depSymbol = symbolLookup.get(identifier);
+      // If this is a re-export, find the original module. The last export
+      // with a matching local wins.
+      let depSymbol;
+      for (let [key, val] of depSymbols) {
+        if (val.local === identifier) {
+          depSymbol = key;
+        }
+      }
       if (depSymbol != null) {
         let resolved = this.getResolvedAsset(dep, boundary);
         if (!resolved || resolved.id === asset.id) {
