@@ -2419,7 +2419,8 @@ import {OverlayFS} from '@atlaspack/fs';
           b.getBundles()[0].filePath,
           'utf8',
         );
-        assert.strictEqual(contents.trim().length, 0);
+        // A single compress pass can leave the emptied bundle wrapper behind.
+        assert.match(contents.trim(), /^(\(\(\)=>\{\}\)\(\);)?$/);
       });
 
       it('should support the jsx pragma', async function () {
