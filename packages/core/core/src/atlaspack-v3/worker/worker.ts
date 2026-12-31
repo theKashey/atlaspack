@@ -9,6 +9,7 @@ import assert from 'assert';
 import * as napi from '@atlaspack/rust';
 // @ts-expect-error TS2305
 import type {JsCallable} from '@atlaspack/rust';
+import type {VLQMap} from '@atlaspack/source-map';
 import {NodeFS} from '@atlaspack/fs';
 import {NodePackageManager} from '@atlaspack/package-manager';
 import type {
@@ -40,6 +41,10 @@ const CONFIG = Symbol.for('parcel-plugin-config');
 export class AtlaspackWorker {
   #resolvers: Map<string, ResolverState<any>>;
   #transformers: Map<string, TransformerState<any>>;
+  // Not cleared with the rest of the state: Rust tracks which environments
+  // each worker has received for the lifetime of the worker.
+  // @ts-expect-error TS2724
+  #environments: Map<string, napi.Environment> = new Map();
   #fs: FileSystem;
   #packageManager: NodePackageManager;
   #options: Options | undefined;
@@ -204,7 +209,93 @@ export class AtlaspackWorker {
   runTransformerTransform: JsCallable<
     [RunTransformerTransformOptions, Buffer, string | null | undefined],
     Promise<RunTransformerTransformResult>
-  > = jsCallable(async ({key, asset: innerAsset}, contents, map) => {
+  > = jsCallable(
+    async (
+      {
+        keys,
+        originalType,
+        envKey,
+        env: napiEnv,
+        asset: innerAsset,
+      }: RunTransformerTransformOptions,
+      contents: Buffer,
+      map: string | null | undefined,
+    ): Promise<RunTransformerTransformResult> => {
+      // Must stay before the first await: Rust records the environment as sent
+      // to this worker once this call starts.
+      if (napiEnv != null) {
+        this.#environments.set(envKey, napiEnv);
+      }
+      const cachedEnv = this.#environments.get(envKey);
+      if (cachedEnv == null) {
+        throw new Error(`Environment not found: ${envKey}`);
+      }
+
+      const stats = innerAsset.stats;
+      let currentAsset = {...innerAsset, env: cachedEnv, stats: {...stats}};
+      let currentContents: Buffer = contents;
+      let currentMap: string | VLQMap | null | undefined = map;
+      let mapChanged = false;
+      let cacheBailouts: Array<Array<string>> = [];
+
+      for (let i = 0; i < keys.length; i++) {
+        let hasNext = i + 1 < keys.length;
+        let metaBefore = hasNext ? snapshotMeta(currentAsset.meta) : null;
+
+        let output;
+        try {
+          output = await this.#transform(
+            keys[i],
+            currentAsset,
+            currentContents,
+            currentMap,
+          );
+        } catch (error: any) {
+          // eslint-disable-next-line no-console
+          console.error(error);
+          return [null, null, '', cacheBailouts, i, error];
+        }
+
+        cacheBailouts.push(output.cacheBailouts);
+        if (output.map != null) {
+          currentMap = output.map;
+          mapChanged = true;
+        }
+
+        // Continue only while handing the result to the next transformer gives
+        // it the same input as a round trip through Rust would.
+        if (
+          !hasNext ||
+          output.result.type !== originalType ||
+          metaBefore == null ||
+          snapshotMeta(output.result.meta) !== metaBefore
+        ) {
+          return [
+            output.result,
+            output.assetBuffer,
+            mapChanged ? JSON.stringify(currentMap) : '',
+            cacheBailouts,
+            i + 1,
+          ];
+        }
+
+        currentAsset = nextInnerAsset(currentAsset, output.result, stats);
+        currentContents = output.assetBuffer ?? Buffer.alloc(0);
+      }
+
+      throw new Error(
+        '[V3] runTransformerTransform called without transformers',
+      );
+    },
+  );
+
+  async #transform(
+    key: string,
+    // @ts-expect-error TS2694
+    innerAsset: napi.Asset,
+    contents: Buffer,
+    map: string | VLQMap | null | undefined,
+  ): Promise<TransformOutput> {
     const instance = this.#transformers.get(key);
     if (!instance) {
       throw new Error(`Transformer not found: ${key}`);
@@ -227,7 +318,6 @@ export class AtlaspackWorker {
     const env = new Environment(innerAsset.env);
     let mutableAsset = new MutableAsset(
       innerAsset,
-      // @ts-expect-error TS2345
       contents,
       env,
       this.#fs,
@@ -356,13 +446,12 @@ export class AtlaspackWorker {
       cacheBailouts.push(`Plugin options accessed`);
     }
 
-    return [
-      {
+    return {
+      result: {
         id: mutableAsset.id,
         bundleBehavior: bundleBehaviorMap.intoNullable(
           mutableAsset.bundleBehavior,
         ),
-        code: [],
         filePath: mutableAsset.filePath,
         isBundleSplittable: mutableAsset.isBundleSplittable,
         isSource: mutableAsset.isSource,
@@ -377,14 +466,14 @@ export class AtlaspackWorker {
       },
       assetBuffer,
       // Only send back the map if it has changed
-      mutableAsset.isMapDirty
+      map: mutableAsset.isMapDirty
         ? // @ts-expect-error TS2533
-          JSON.stringify((await mutableAsset.getMap()).toVLQ())
-        : '',
+          (await mutableAsset.getMap()).toVLQ()
+        : null,
       // Limit to first 10 bailouts
-      cacheBailouts.slice(0, 10),
-    ];
-  });
+      cacheBailouts: cacheBailouts.slice(0, 10),
+    };
+  }
 
   get options() {
     if (this.#options == null) {
@@ -532,17 +621,105 @@ type RunResolverResolveResult = {
 };
 
 type RunTransformerTransformOptions = {
-  key: string;
+  // Transformers to run in order on the asset
+  keys: Array<string>;
+  // Stop after a transformer changes the asset away from this type, so Rust
+  // can pick the next pipeline
+  originalType?: string;
+  envKey: string;
+  // Only sent the first time this worker sees `envKey`
   // @ts-expect-error TS2724
-  env: napi.Environment;
+  env?: napi.Environment;
   // @ts-expect-error TS2694
   asset: napi.Asset;
 };
 
-type RunTransformerTransformResult = [
+type RunTransformerTransformResult =
+  | [
+      // @ts-expect-error TS2694
+      napi.RpcAssetResult,
+      Buffer | null,
+      string,
+      Array<Array<string>>,
+      // Number of transformers that ran
+      number,
+    ]
+  | [
+      null,
+      null,
+      '',
+      Array<Array<string>>,
+      // Index of the transformer that failed
+      number,
+      unknown,
+    ];
+
+type TransformOutput = {
   // @ts-expect-error TS2694
-  napi.RpcAssetResult,
-  Buffer,
-  string,
-  boolean,
-];
+  result: napi.RpcAssetResult;
+  assetBuffer: Buffer | null;
+  map: VLQMap | null;
+  cacheBailouts: Array<string>;
+};
+
+/**
+ * Rust extracts some meta fields into asset fields and merges them back,
+ * which reorders keys. If a transformer changes meta, the next transformer
+ * must receive the asset from Rust. Returns null when meta can not be
+ * compared, which also hands the asset back to Rust.
+ */
+function snapshotMeta(meta: unknown): string | null {
+  try {
+    return JSON.stringify([Object.keys(meta ?? {}), meta]);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Builds the asset the next transformer receives, with the values Rust would
+ * send after deserialising `result` into an asset and serialising it again.
+ */
+function nextInnerAsset(
+  // @ts-expect-error TS2694
+  previous: napi.Asset,
+  // @ts-expect-error TS2694
+  result: napi.RpcAssetResult,
+  // @ts-expect-error TS2694
+  stats: napi.Asset['stats'],
+  // @ts-expect-error TS2694
+): napi.Asset {
+  // @ts-expect-error TS2694
+  let next: napi.Asset = {
+    ...previous,
+    bundleBehavior: result.bundleBehavior ?? null,
+    filePath: result.filePath,
+    id: result.id,
+    isBundleSplittable: result.isBundleSplittable,
+    isSource: result.isSource,
+    meta: result.meta,
+    pipeline: result.pipeline ?? null,
+    query: result.query ?? null,
+    sideEffects: result.sideEffects,
+    stats: {...stats},
+    // @ts-expect-error TS7006
+    symbols: result.symbols.map((symbol) => ({
+      local: symbol.local,
+      exported: symbol.exported,
+      loc: symbol.loc ?? null,
+      isWeak: symbol.isWeak,
+      isEsmExport: symbol.isEsmExport,
+      selfReferenced: symbol.selfReferenced,
+      isStaticBindingSafe: symbol.isStaticBindingSafe,
+    })),
+    type: result.type,
+  };
+
+  if (result.uniqueKey != null) {
+    next.uniqueKey = result.uniqueKey;
+  } else {
+    delete next.uniqueKey;
+  }
+
+  return next;
+}

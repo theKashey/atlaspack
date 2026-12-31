@@ -48,6 +48,15 @@ impl Serialize for Asset {
       state.serialize_field("uniqueKey", unique_key)?;
     }
 
+    state.serialize_field("meta", &self.serialized_meta())?;
+    state.end()
+  }
+}
+
+impl Asset {
+  /// The `meta` object as it is serialized, with the fields that are extracted into
+  /// dedicated struct fields on deserialization merged back in.
+  pub fn serialized_meta(&self) -> serde_json::Map<String, serde_json::Value> {
     let mut meta = self.meta.clone();
 
     insert_json!(meta, "conditions", &self.conditions);
@@ -69,8 +78,7 @@ impl Serialize for Asset {
     insert_if_not_none!(meta, "id", &self.packaging_id);
     insert_if_not_none!(meta, "interpreter", &self.interpreter);
 
-    state.serialize_field("meta", &meta)?;
-    state.end()
+    meta
   }
 }
 

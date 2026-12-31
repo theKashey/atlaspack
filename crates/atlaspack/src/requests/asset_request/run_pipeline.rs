@@ -10,6 +10,11 @@ use serde::ser::{SerializeStruct, Serializer};
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use atlaspack_core::plugin::TransformResult;
+use atlaspack_core::plugin::TransformerPlugin;
+use atlaspack_core::types::FileType;
 
 use crate::plugins::PluginsRef;
 use crate::plugins::TransformerPipeline;
@@ -45,7 +50,7 @@ pub async fn run_pipeline(input: RunPipelineInput) -> anyhow::Result<RunPipeline
     project_root,
   } = input;
 
-  let mut current_asset = asset.clone();
+  let mut current_asset = asset;
   let mut dependencies = Vec::new();
   let mut discovered_assets = Vec::new();
   let mut invalidations = Vec::new();
@@ -54,8 +59,17 @@ pub async fn run_pipeline(input: RunPipelineInput) -> anyhow::Result<RunPipeline
 
   let mut cache_bailout = false;
 
-  for transformer in pipeline.transformers() {
-    let transform_result = transformer.transform(current_asset).await?;
+  let transformers = pipeline.transformers();
+  let mut next_transformer = 0;
+
+  while next_transformer < transformers.len() {
+    let (transform_result, ran) = run_transformers(
+      &transformers[next_transformer..],
+      current_asset,
+      &original_asset_type,
+    )
+    .await?;
+    next_transformer += ran;
 
     if transform_result.cache_bailout {
       cache_bailout = true;
@@ -100,6 +114,28 @@ pub async fn run_pipeline(input: RunPipelineInput) -> anyhow::Result<RunPipeline
     project_root: project_root.clone(),
     cache_bailout,
   })
+}
+
+/// Runs the first transformer, or several consecutive Node.js transformers in a single call.
+/// Returns the result and how many transformers ran.
+async fn run_transformers(
+  transformers: &[Arc<dyn TransformerPlugin>],
+  asset: Asset,
+  original_asset_type: &FileType,
+) -> anyhow::Result<(TransformResult, usize)> {
+  #[cfg(feature = "nodejs")]
+  {
+    use atlaspack_plugin_rpc::nodejs::NodejsRpcTransformerPlugin;
+
+    let batch = NodejsRpcTransformerPlugin::batchable_prefix(transformers);
+    if batch.len() > 1 {
+      return NodejsRpcTransformerPlugin::transform_batch(&batch, asset, original_asset_type).await;
+    }
+  }
+  #[cfg(not(feature = "nodejs"))]
+  let _ = original_asset_type;
+
+  Ok((transformers[0].transform(asset).await?, 1))
 }
 
 impl Cacheable for RunPipelineInput {

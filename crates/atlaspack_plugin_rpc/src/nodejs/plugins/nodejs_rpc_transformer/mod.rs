@@ -9,6 +9,7 @@ use napi::JsObject;
 use napi::JsString;
 use napi::JsUnknown;
 use napi::bindgen_prelude::FromNapiValue;
+use std::any::Any;
 use std::borrow::Cow;
 use std::fmt;
 use std::fmt::Debug;
@@ -48,6 +49,7 @@ pub struct NodejsRpcTransformerPlugin {
   conditions: Conditions,
   project_root: PathBuf,
   cache_key: CacheStatus,
+  batching_enabled: bool,
 }
 
 impl Debug for NodejsRpcTransformerPlugin {
@@ -182,6 +184,11 @@ impl NodejsRpcTransformerPlugin {
       plugin_node: plugin_node.clone(),
       conditions,
       cache_key,
+      batching_enabled: ctx
+        .options
+        .env
+        .get("ATLASPACK_BATCH_JS_TRANSFORMERS")
+        .is_some_and(|value| value == "true"),
     })
   }
 }
@@ -206,51 +213,124 @@ impl TransformerPlugin for NodejsRpcTransformerPlugin {
   }
 
   async fn transform(&self, asset: Asset) -> Result<TransformResult, Error> {
-    let stats = asset.stats.clone();
+    let (result, _) = Self::run_transformers(&[self], asset, None).await?;
+    Ok(result)
+  }
+}
 
-    let original_source_map = asset.map.clone();
-    let source_map = if let Some(map) = asset.map.as_ref() {
-      Some(map.clone().to_json(None)?)
-    } else {
-      None
+impl NodejsRpcTransformerPlugin {
+  /// Returns the leading transformers of `transformers` that can run back to back in a single
+  /// call to one Node.js worker. Returns fewer than two when batching does not apply.
+  pub fn batchable_prefix(
+    transformers: &[Arc<dyn TransformerPlugin>],
+  ) -> Vec<&NodejsRpcTransformerPlugin> {
+    let mut batch: Vec<&NodejsRpcTransformerPlugin> = Vec::new();
+
+    for transformer in transformers {
+      let transformer: &dyn Any = transformer.as_ref();
+      let Some(transformer) = transformer.downcast_ref::<NodejsRpcTransformerPlugin>() else {
+        break;
+      };
+
+      if !transformer.batching_enabled {
+        break;
+      }
+
+      if let Some(first) = batch.first()
+        && !Arc::ptr_eq(&first.nodejs_workers, &transformer.nodejs_workers)
+      {
+        break;
+      }
+
+      batch.push(transformer);
+    }
+
+    batch
+  }
+
+  /// Runs `transformers` in order in a single call to one Node.js worker.
+  ///
+  /// The worker stops after the first transformer whose result changes the asset type away from
+  /// `original_type`, or whose result can not be handed to the next transformer exactly as it
+  /// would be after a round trip through Rust. Returns the result and how many transformers ran.
+  pub async fn transform_batch(
+    transformers: &[&NodejsRpcTransformerPlugin],
+    asset: Asset,
+    original_type: &FileType,
+  ) -> anyhow::Result<(TransformResult, usize)> {
+    Self::run_transformers(transformers, asset, Some(original_type.clone())).await
+  }
+
+  async fn run_transformers(
+    transformers: &[&NodejsRpcTransformerPlugin],
+    mut asset: Asset,
+    original_type: Option<FileType>,
+  ) -> anyhow::Result<(TransformResult, usize)> {
+    let first = transformers
+      .first()
+      .ok_or_else(|| anyhow::anyhow!("No transformers to run"))?;
+
+    let keys: Vec<String> = transformers
+      .iter()
+      .map(|t| t.plugin_node.package_name.clone())
+      .collect();
+
+    let code = std::mem::take(asset.code.get_mut());
+    let source_map = match asset.map.as_mut() {
+      Some(map) => Some(map.to_json(None)?),
+      None => None,
     };
 
-    let run_transformer_opts = RpcTransformerOpts {
-      key: self.plugin_node.package_name.clone(),
-      asset: Asset {
-        code: Default::default(),
-        ..asset.clone()
-      },
+    let env_key = {
+      let mut hasher = IdentifierHasher::new();
+      asset.env.hash(&mut hasher);
+      hasher.finish()
     };
 
-    let (result, contents, map, cache_bailouts) = self
-      .nodejs_workers
-      .next_worker()
+    let worker = first.nodejs_workers.next_worker();
+    let sent_environments = worker.sent_environments.clone();
+    let shared_asset = Arc::new(asset);
+
+    let outcome = worker
       .transformer_register_fn
       .call(
-        move |env| {
-          let run_transformer_opts = env.to_js_value(&run_transformer_opts)?;
+        {
+          let asset = shared_asset.clone();
+          move |env| {
+            let mut sent_environments = sent_environments.lock();
+            let is_new_env = !sent_environments.contains(&env_key);
 
-          // Passing in an empty buffer causes napi to panic. If asset has no
-          // code, we pass an empty Vec instead.
-          let contents = if asset.code.is_empty() {
-            env.create_buffer_with_data(Vec::new())?
-          } else {
-            let mut contents = env.create_buffer(asset.code.len())?;
-            contents.copy_from_slice(&asset.code);
-            contents
-          };
+            let run_transformer_opts = env.to_js_value(&RpcTransformerOpts {
+              keys: &keys,
+              original_type: original_type.as_ref(),
+              env_key: format!("{:016x}", env_key),
+              env: is_new_env.then(|| asset.env.as_ref()),
+              asset: RpcAssetView(&asset),
+            })?;
 
-          let map = if let Some(map) = source_map {
-            env.create_string(&map)?.into_unknown()
-          } else {
-            env.get_undefined()?.into_unknown()
-          };
+            let contents = env.create_buffer_with_data(code)?;
 
-          Ok(vec![run_transformer_opts, contents.into_unknown(), map])
+            let map = if let Some(map) = source_map {
+              env.create_string(&map)?.into_unknown()
+            } else {
+              env.get_undefined()?.into_unknown()
+            };
+
+            let args = vec![run_transformer_opts, contents.into_unknown(), map];
+            sent_environments.insert(env_key);
+
+            Ok(args)
+          }
         },
         |env, return_value| {
           let return_value = JsObject::from_unknown(return_value)?;
+
+          let error = return_value.get_element::<JsUnknown>(5)?;
+          if !matches!(error.get_type()?, napi::ValueType::Undefined) {
+            let failed_index = return_value.get_element::<JsUnknown>(4)?;
+            let failed_index = env.from_js_value::<usize, _>(failed_index)?;
+            return Ok(Err((failed_index, napi::Error::from(error))));
+          }
 
           let transform_result = return_value.get_element::<JsUnknown>(0)?;
           let transform_result = env.from_js_value::<RpcAssetResult, _>(transform_result)?;
@@ -271,23 +351,58 @@ impl TransformerPlugin for NodejsRpcTransformerPlugin {
           let map = if map.is_empty() {
             None
           } else {
-            Some(map.into_owned()?)
+            Some(map.take())
           };
 
           let bailouts = return_value.get_element::<JsUnknown>(3)?;
-          let bailouts = env.from_js_value::<Vec<String>, _>(bailouts)?;
+          let bailouts = env.from_js_value::<Vec<Vec<String>>, _>(bailouts)?;
 
-          Ok((transform_result, contents, map, bailouts))
+          let ran = return_value.get_element::<JsUnknown>(4)?;
+          let ran = env.from_js_value::<usize, _>(ran)?;
+
+          Ok(Ok((transform_result, contents, map, bailouts, ran)))
         },
       )
-      .await
-      .with_context(|| {
-        format!(
-          "Failed to transform asset '{}' with transformer '{}'",
-          asset.file_path.display(),
-          self.plugin_node.package_name
-        )
-      })?;
+      .await;
+
+    drop(worker);
+
+    let asset = Arc::try_unwrap(shared_asset).unwrap_or_else(|asset| (*asset).clone());
+
+    let context = |index: usize| {
+      format!(
+        "Failed to transform asset '{}' with transformer '{}'",
+        asset.file_path.display(),
+        transformers[index.min(transformers.len() - 1)]
+          .plugin_node
+          .package_name
+      )
+    };
+
+    let (result, contents, map, cache_bailouts, ran) = match outcome {
+      Ok(Ok(output)) => output,
+      Ok(Err((failed_index, error))) => {
+        return Err(Error::from(error).context(context(failed_index)));
+      }
+      Err(error) => return Err(Error::from(error).context(context(0))),
+    };
+
+    if ran == 0 || ran > transformers.len() {
+      return Err(anyhow::anyhow!(
+        "Node.js worker reported running {} of {} transformers for asset '{}'",
+        ran,
+        transformers.len(),
+        asset.file_path.display()
+      ));
+    }
+
+    let map = match map {
+      Some(json) => {
+        let json = String::from_utf8(json).context("Source map returned by transformer")?;
+        Some(SourceMap::from_json(&first.project_root, &json)?)
+      }
+      None => asset.map,
+    };
 
     // Extract meta fields into struct fields to match the serialization/deserialization behavior.
     // The JS transformer sets values in meta, but Rust serialization expects them as struct fields.
@@ -302,15 +417,10 @@ impl TransformerPlugin for NodejsRpcTransformerPlugin {
       bundle_behavior: result.bundle_behavior,
       file_path: result.file_path,
       file_type: result.file_type,
-      map: if let Some(json) = map {
-        Some(SourceMap::from_json(&self.project_root, &json)?)
-      } else {
-        original_source_map
-      },
+      map,
       meta,
       pipeline: result.pipeline,
       query: result.query,
-      stats,
       symbols: result.symbols,
       unique_key: result.unique_key,
       side_effects: result.side_effects,
@@ -332,14 +442,20 @@ impl TransformerPlugin for NodejsRpcTransformerPlugin {
       ..asset
     };
 
-    let cache_bailout = !cache_bailouts.is_empty();
+    let mut cache_bailout = false;
 
-    if cache_bailout {
+    for (transformer, bailouts) in transformers.iter().zip(cache_bailouts.iter()) {
+      if bailouts.is_empty() {
+        continue;
+      }
+
+      cache_bailout = true;
+
       tracing::debug!(
         "Transformer({}) bailout for asset '{}'\n{}",
-        self.plugin_node.package_name,
+        transformer.plugin_node.package_name,
         transformed_asset.file_path.display(),
-        cache_bailouts
+        bailouts
           .iter()
           .map(|b| format!("- {}", b))
           .collect::<Vec<String>>()
@@ -347,13 +463,16 @@ impl TransformerPlugin for NodejsRpcTransformerPlugin {
       );
     }
 
-    Ok(TransformResult {
-      // Adding dependencies from Node plugins isn't yet supported
-      // TODO: Handle invalidations
-      asset: transformed_asset,
-      cache_bailout,
-      ..Default::default()
-    })
+    Ok((
+      TransformResult {
+        // Adding dependencies from Node plugins isn't yet supported
+        // TODO: Handle invalidations
+        asset: transformed_asset,
+        cache_bailout,
+        ..Default::default()
+      },
+      ran,
+    ))
   }
 }
 
@@ -367,7 +486,6 @@ pub struct RpcAssetResult {
   pub file_path: PathBuf,
   #[serde(rename = "type")]
   pub file_type: FileType,
-  pub code: Code,
   pub meta: JSONObject,
   pub pipeline: Option<String>,
   pub query: Option<String>,
@@ -395,9 +513,99 @@ pub struct RpcEnvironmentResult {
   pub source_type: Option<SourceType>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RpcTransformerOpts {
-  pub key: String,
-  pub asset: Asset,
+struct RpcTransformerOpts<'a> {
+  keys: &'a [String],
+  #[serde(skip_serializing_if = "Option::is_none")]
+  original_type: Option<&'a FileType>,
+  /// The worker caches environments by this key, so `env` is only sent the first time a worker
+  /// sees an environment
+  env_key: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  env: Option<&'a Environment>,
+  asset: RpcAssetView<'a>,
+}
+
+/// Serializes the asset fields that the Node.js worker reads, with the same values as the
+/// `Asset` serializer. `code` and `map` are sent separately and `env` is sent by key.
+struct RpcAssetView<'a>(&'a Asset);
+
+impl Serialize for RpcAssetView<'_> {
+  fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+  where
+    S: serde::Serializer,
+  {
+    use serde::ser::SerializeStruct;
+
+    let asset = self.0;
+    let mut state = serializer.serialize_struct("Asset", 13)?;
+    state.serialize_field("bundleBehavior", &asset.bundle_behavior)?;
+    state.serialize_field("filePath", &asset.file_path)?;
+    state.serialize_field("id", &asset.id)?;
+    state.serialize_field("isBundleSplittable", &asset.is_bundle_splittable)?;
+    state.serialize_field("isSource", &asset.is_source)?;
+    state.serialize_field("pipeline", &asset.pipeline)?;
+    state.serialize_field("query", &asset.query)?;
+    state.serialize_field("sideEffects", &asset.side_effects)?;
+    state.serialize_field("stats", &asset.stats)?;
+    state.serialize_field("symbols", &asset.symbols)?;
+    state.serialize_field("type", &asset.file_type)?;
+    if let Some(unique_key) = &asset.unique_key {
+      state.serialize_field("uniqueKey", unique_key)?;
+    }
+    state.serialize_field("meta", &asset.serialized_meta())?;
+    state.end()
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use pretty_assertions::assert_eq;
+  use serde_json::json;
+
+  use super::*;
+
+  #[test]
+  fn rpc_asset_view_matches_asset_serialization_without_unused_fields() {
+    let mut meta = JSONObject::new();
+    meta.insert("custom".into(), json!({"nested": [1, 2]}));
+
+    let asset = Asset {
+      id: "asset-id".into(),
+      file_path: PathBuf::from("/project/src/index.js"),
+      file_type: FileType::Js,
+      code: Code::from("ignored"),
+      meta,
+      query: Some("a=b".into()),
+      unique_key: Some("unique".into()),
+      symbols: Some(vec![Symbol {
+        local: "local".into(),
+        exported: "exported".into(),
+        ..Symbol::default()
+      }]),
+      config_path: Some("config".into()),
+      content_key: Some("content".into()),
+      has_cjs_exports: true,
+      packaging_id: Some("packaging".into()),
+      ..Asset::default()
+    };
+
+    let mut expected = serde_json::to_value(&asset).unwrap();
+    let expected_fields = expected.as_object_mut().unwrap();
+    for unused in [
+      "env",
+      "configKeyPath",
+      "configPath",
+      "contentKey",
+      "outputHash",
+    ] {
+      expected_fields.remove(unused);
+    }
+
+    assert_eq!(
+      serde_json::to_value(RpcAssetView(&asset)).unwrap(),
+      expected
+    );
+  }
 }

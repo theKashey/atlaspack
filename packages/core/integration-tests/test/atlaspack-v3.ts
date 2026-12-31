@@ -527,4 +527,184 @@ describe.v3('AtlaspackV3', function () {
       );
     });
   });
+
+  describe('consecutive Node.js transformers', () => {
+    // Plugins write what they observe into the code, so the output only
+    // matches if every transformer sees the same input with and without
+    // batching.
+    async function buildWithBatching(
+      dir: string,
+      batch: boolean,
+    ): Promise<string> {
+      let b = await bundle(join(dir, 'index.js'), {
+        inputFS,
+        defaultConfig: undefined,
+        defaultTargetOptions: {
+          distDir: join(dir, `dist-${String(batch)}`),
+          sourceMaps: true,
+        },
+        env: {...process.env, ATLASPACK_BATCH_JS_TRANSFORMERS: String(batch)},
+        featureFlags: {atlaspackV3: true},
+      });
+      let bundles = b.getBundles();
+      assert.equal(bundles.length, 1);
+      let code = await outputFS.readFile(bundles[0].filePath, 'utf8');
+      let map = await outputFS.readFile(bundles[0].filePath + '.map', 'utf8');
+      return code + '\n' + map;
+    }
+
+    it('produce the same output when batched', async () => {
+      const dir = join(__dirname, 'tmp', 'batched-transformers');
+      await inputFS.rimraf(dir);
+      await inputFS.mkdirp(dir);
+
+      await fsFixture(inputFS, dir)`
+        index.js:
+          import {value} from './other.js';
+          export default value;
+
+        other.js:
+          export const value = 42;
+
+        .parcelrc:
+          {
+            "extends": "@atlaspack/config-default",
+            "transformers": {
+              "*.js": [
+                "./observe.js",
+                "./set-meta.js",
+                "./observe.js",
+                "./set-map.js",
+                "./observe.js",
+                "./observe.js",
+                "..."
+              ]
+            }
+          }
+
+        observe.js:
+          const {Transformer} = require('@atlaspack/plugin');
+          module.exports = new Transformer({
+            async transform({asset}) {
+              let map = await asset.getMap();
+              let seen = JSON.stringify({
+                meta: asset.meta,
+                metaKeys: Object.keys(asset.meta),
+                query: asset.query.toString(),
+                pipeline: asset.pipeline,
+                uniqueKey: asset.uniqueKey,
+                isSource: asset.isSource,
+                sideEffects: asset.sideEffects,
+                size: asset.stats.size,
+                symbols: [...asset.symbols.exportSymbols()],
+                map: map ? map.toVLQ() : null,
+                env: asset.env.context,
+              });
+              let code = await asset.getCode();
+              asset.setCode(code + String.fromCharCode(10) + '// ' + seen);
+              return [asset];
+            }
+          });
+
+        set-meta.js:
+          const {Transformer} = require('@atlaspack/plugin');
+          module.exports = new Transformer({
+            async transform({asset}) {
+              asset.meta.addedByPlugin = asset.filePath.endsWith('index.js');
+              asset.symbols.set('extra', 'extraLocal');
+              return [asset];
+            }
+          });
+
+        set-map.js:
+          const {Transformer} = require('@atlaspack/plugin');
+          const SourceMap = require('@atlaspack/source-map').default;
+          module.exports = new Transformer({
+            async transform({asset, options}) {
+              let map = new SourceMap(options.projectRoot);
+              map.addVLQMap({
+                mappings: 'AAAA;AACA',
+                sources: [asset.filePath],
+                sourcesContent: [null],
+                names: [],
+              });
+              asset.setMap(map);
+              return [asset];
+            }
+          });
+
+        yarn.lock:
+      `;
+
+      try {
+        let batched = await buildWithBatching(dir, true);
+        let unbatched = await buildWithBatching(dir, false);
+        assert.equal(batched, unbatched);
+        assert.ok(batched.includes('addedByPlugin'));
+      } finally {
+        await inputFS.rimraf(dir);
+      }
+    });
+
+    it('report the transformer that failed', async () => {
+      const dir = join(__dirname, 'tmp', 'batched-transformers-error');
+      await inputFS.rimraf(dir);
+      await inputFS.mkdirp(dir);
+
+      await fsFixture(inputFS, dir)`
+        index.js:
+          export default 42;
+
+        .parcelrc:
+          {
+            "extends": "@atlaspack/config-default",
+            "transformers": {
+              "*.js": ["./noop.js", "./throws.js", "./noop.js", "..."]
+            }
+          }
+
+        noop.js:
+          const {Transformer} = require('@atlaspack/plugin');
+          module.exports = new Transformer({
+            async transform({asset}) {
+              return [asset];
+            }
+          });
+
+        throws.js:
+          const {Transformer} = require('@atlaspack/plugin');
+          module.exports = new Transformer({
+            async transform() {
+              throw new Error('transformer-failure');
+            }
+          });
+
+        yarn.lock:
+      `;
+
+      try {
+        for (let batch of [true, false]) {
+          await assert.rejects(
+            () =>
+              bundle(join(dir, 'index.js'), {
+                inputFS,
+                defaultConfig: undefined,
+                env: {
+                  ...process.env,
+                  ATLASPACK_BATCH_JS_TRANSFORMERS: String(batch),
+                },
+                featureFlags: {atlaspackV3: true},
+              }),
+            (error: any) => {
+              let message = JSON.stringify(error.diagnostics ?? error.message);
+              assert.ok(message.includes('throws.js'), message);
+              return true;
+            },
+          );
+        }
+      } finally {
+        await inputFS.rimraf(dir);
+      }
+    });
+  });
 });
