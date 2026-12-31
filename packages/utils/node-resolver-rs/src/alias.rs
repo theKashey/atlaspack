@@ -49,6 +49,10 @@ impl AliasMap {
   }
 
   pub fn resolve_alias(&self, specifier: &Specifier) -> Option<Cow<'_, AliasValue>> {
+    if self.map.is_empty() {
+      return None;
+    }
+
     if let Some(alias) = self.lookup_alias(specifier) {
       return Some(alias);
     }
@@ -110,48 +114,79 @@ impl AliasMap {
     None
   }
 
+  pub fn is_empty(&self) -> bool {
+    self.map.is_empty()
+  }
+
   fn lookup_alias(&self, specifier: &Specifier) -> Option<Cow<'_, AliasValue>> {
     if let Some(value) = self.map.get(specifier) {
       return Some(Cow::Borrowed(value));
     }
 
+    // This loop runs for every probe of every resolution, so it avoids allocating per entry.
+    let specifier_path = match specifier {
+      Specifier::Relative(path) | Specifier::Absolute(path) | Specifier::Tilde(path) => {
+        Some(path.as_os_str().to_string_lossy())
+      }
+      _ => None,
+    };
+    let mut specifier_package_path: Option<String> = None;
+    let mut key_package_path = String::new();
+
     // Match glob aliases.
     for (key, value) in &self.map {
-      let (glob, path) = match (key, specifier) {
-        (Specifier::Relative(glob), Specifier::Relative(path))
-        | (Specifier::Absolute(glob), Specifier::Absolute(path))
-        | (Specifier::Tilde(glob), Specifier::Tilde(path)) => (
-          glob.as_os_str().to_string_lossy().into_owned(),
-          path.as_os_str().to_string_lossy().into_owned(),
-        ),
+      let key_path;
+      let (glob, path): (&str, &str) = match (key, specifier) {
+        (Specifier::Relative(glob), Specifier::Relative(_))
+        | (Specifier::Absolute(glob), Specifier::Absolute(_))
+        | (Specifier::Tilde(glob), Specifier::Tilde(_)) => {
+          key_path = glob.as_os_str().to_string_lossy();
+          let path = specifier_path.as_deref().unwrap_or_default();
+          if is_literal_glob(&key_path) && key_path != path {
+            continue;
+          }
+          (&key_path, path)
+        }
         (Specifier::Package(module_a, glob), Specifier::Package(module_b, path))
           if module_a == module_b =>
         {
-          (glob.clone(), path.clone())
+          if is_literal_glob(glob) && glob != path {
+            continue;
+          }
+          (glob, path)
         }
         (Specifier::Package(module_a, subpath_a), Specifier::Package(module_b, subpath_b)) => {
           // Glob could be in the package name, e.g. "@internal/*"
-          (
-            format!("{}/{}", module_a, subpath_a),
-            format!("{}/{}", module_b, subpath_b),
-          )
+          if is_literal_glob(module_a)
+            && is_literal_glob(subpath_a)
+            && !joined_eq(module_a, subpath_a, module_b, subpath_b)
+          {
+            continue;
+          }
+          key_package_path.clear();
+          key_package_path.push_str(module_a);
+          key_package_path.push('/');
+          key_package_path.push_str(subpath_a);
+          let path =
+            specifier_package_path.get_or_insert_with(|| format!("{}/{}", module_b, subpath_b));
+          (&key_package_path, path)
         }
         _ => continue,
       };
 
-      if let Some(captures) = glob_match_with_captures(&glob, &path) {
+      if let Some(captures) = glob_match_with_captures(glob, path) {
         let res = match value {
           AliasValue::Specifier(specifier) => AliasValue::Specifier(match specifier {
             Specifier::Relative(r) => {
-              Specifier::Relative(replace_path_captures(r, &path, &captures)?)
+              Specifier::Relative(replace_path_captures(r, path, &captures)?)
             }
             Specifier::Absolute(r) => {
-              Specifier::Absolute(replace_path_captures(r, &path, &captures)?)
+              Specifier::Absolute(replace_path_captures(r, path, &captures)?)
             }
-            Specifier::Tilde(r) => Specifier::Tilde(replace_path_captures(r, &path, &captures)?),
+            Specifier::Tilde(r) => Specifier::Tilde(replace_path_captures(r, path, &captures)?),
             Specifier::Package(module, subpath) => Specifier::Package(
               module.clone(),
-              replace_captures(subpath, &path, &captures).to_string(),
+              replace_captures(subpath, path, &captures).to_string(),
             ),
             _ => return Some(Cow::Borrowed(value)),
           }),
@@ -164,6 +199,32 @@ impl AliasMap {
 
     None
   }
+}
+
+/// Whether `glob_match` treats `glob` as a plain string, i.e. it only matches a byte-identical
+/// path. On Windows a `/` in a glob also matches `\`, so globs containing it are not literal there.
+fn is_literal_glob(glob: &str) -> bool {
+  !glob.bytes().any(|b| {
+    matches!(
+      b,
+      b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b',' | b'\\' | b'!'
+    ) || (cfg!(windows) && b == b'/')
+  })
+}
+
+/// Compares `"{module_a}/{subpath_a}"` with `"{module_b}/{subpath_b}"` without allocating.
+fn joined_eq(module_a: &str, subpath_a: &str, module_b: &str, subpath_b: &str) -> bool {
+  module_a.len() + subpath_a.len() == module_b.len() + subpath_b.len()
+    && module_a
+      .bytes()
+      .chain(std::iter::once(b'/'))
+      .chain(subpath_a.bytes())
+      .eq(
+        module_b
+          .bytes()
+          .chain(std::iter::once(b'/'))
+          .chain(subpath_b.bytes()),
+      )
 }
 
 fn replace_path_captures(s: &Path, path: &str, captures: &Vec<Range<usize>>) -> Option<PathBuf> {
@@ -201,6 +262,62 @@ fn replace_captures(s: &str, path: &str, captures: &Vec<Range<usize>>) -> String
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn literal_globs_only_match_identical_paths() {
+    let globs = [
+      "foo",
+      "foo/bar",
+      "@scope/pkg",
+      "@scope/pkg/",
+      "lib/test.js",
+      "a.b-c_d~e",
+      "foo/*",
+      "foo/**",
+      "!foo",
+      "foo?",
+      "[ab]",
+      "{a,b}",
+      "a\\b",
+    ];
+    let paths = [
+      "",
+      "foo",
+      "foo/",
+      "foo/bar",
+      "foo//bar",
+      "@scope/pkg",
+      "@scope/pkg/",
+      "lib/test.js",
+      "a.b-c_d~e",
+      "a",
+      "b",
+      "fooo",
+    ];
+    for glob in globs {
+      if !is_literal_glob(glob) {
+        continue;
+      }
+      for path in paths {
+        assert_eq!(
+          glob_match_with_captures(glob, path).is_some(),
+          glob == path,
+          "glob: {glob:?}, path: {path:?}"
+        );
+      }
+    }
+    assert!(is_literal_glob("@scope/pkg"));
+    assert!(!is_literal_glob("@internal/*"));
+  }
+
+  #[test]
+  fn test_joined_eq() {
+    assert!(joined_eq("a", "b/c", "a", "b/c"));
+    assert!(joined_eq("a", "b/c", "a/b", "c"));
+    assert!(joined_eq("@s/p", "", "@s/p", ""));
+    assert!(!joined_eq("a", "b", "a", "c"));
+    assert!(!joined_eq("a", "", "a", "/"));
+  }
 
   #[allow(clippy::single_range_in_vec_init)]
   #[test]

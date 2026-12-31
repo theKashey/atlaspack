@@ -36,6 +36,7 @@ xxhash-rust = { workspace = true, features = ["xxh3"] }
 [dev-dependencies]
 assert_fs = { workspace = true }
 criterion = { workspace = true }
+pretty_assertions = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 is_elevated = { workspace = true }
