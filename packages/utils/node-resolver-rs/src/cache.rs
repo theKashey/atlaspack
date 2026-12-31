@@ -2,11 +2,13 @@ use anyhow::anyhow;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::ops::Deref;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use atlaspack_core::types::File;
 use atlaspack_filesystem::{FileSystemRealPathCache, FileSystemRef};
@@ -29,9 +31,26 @@ pub struct Cache {
   tsconfigs: SharedHashMap<PathBuf, Arc<Result<Arc<TsConfigWrapper>, ResolverError>>>,
   // In particular just the is_dir_cache spends around 8% of the time on a large project resolution
   // hashing paths. Instead of using a hashmap we should try a trie here.
-  is_dir_cache: SharedHashMap<PathBuf, bool>,
-  is_file_cache: SharedHashMap<PathBuf, bool>,
+  // Keyed by the raw path bytes: hashing a `Path` iterates its components, which is much slower.
+  is_dir_cache: SharedHashMap<OsString, bool>,
+  is_file_cache: SharedHashMap<OsString, bool>,
   realpath_cache: FileSystemRealPathCache,
+  canonical_paths: SharedHashMap<OsString, PathBuf>,
+  /// Nearest `package.json` and `tsconfig.json` above a directory, keyed by that directory. The
+  /// search stops at the project root, so entries are only valid for `ancestor_files_root`.
+  ancestor_package_json: SharedHashMap<OsString, AncestorFile>,
+  ancestor_tsconfig_json: SharedHashMap<OsString, AncestorFile>,
+  ancestor_files_root: OnceLock<PathBuf>,
+  memoize: bool,
+}
+
+/// The result of searching for a file in a directory and its ancestors.
+#[derive(Clone, Debug)]
+pub(crate) struct AncestorFile {
+  pub file: Option<PathBuf>,
+  /// Whether the file was missing from the starting directory, so creating it there or in any
+  /// directory up to `file` would change the result.
+  pub missing_from_start: bool,
 }
 
 impl fmt::Debug for Cache {
@@ -99,31 +118,80 @@ impl Cache {
       is_file_cache: SharedHashMap::new(),
       is_dir_cache: SharedHashMap::new(),
       realpath_cache: FileSystemRealPathCache::default(),
+      canonical_paths: SharedHashMap::new(),
+      ancestor_package_json: SharedHashMap::new(),
+      ancestor_tsconfig_json: SharedHashMap::new(),
+      ancestor_files_root: OnceLock::new(),
+      memoize: true,
+    }
+  }
+
+  #[cfg(test)]
+  pub(crate) fn without_memoization(fs: FileSystemRef) -> Self {
+    Self {
+      memoize: false,
+      ..Self::new(fs)
     }
   }
 
   pub fn is_file(&self, path: &Path) -> bool {
-    if let Some(is_file) = self.is_file_cache.get(path) {
+    if let Some(is_file) = self.is_file_cache.get(path.as_os_str()) {
       return is_file;
     }
 
     let is_file = self.fs.is_file(path);
-    self.is_file_cache.insert(path.to_path_buf(), is_file);
+    self
+      .is_file_cache
+      .insert(path.as_os_str().to_os_string(), is_file);
     is_file
   }
 
   pub fn is_dir(&self, path: &Path) -> bool {
-    if let Some(is_file) = self.is_dir_cache.get(path) {
+    if let Some(is_file) = self.is_dir_cache.get(path.as_os_str()) {
       return is_file;
     }
 
     let is_file = self.fs.is_dir(path);
-    self.is_dir_cache.insert(path.to_path_buf(), is_file);
+    self
+      .is_dir_cache
+      .insert(path.as_os_str().to_os_string(), is_file);
     is_file
   }
 
   pub fn canonicalize(&self, path: &Path) -> Result<PathBuf, ResolverError> {
-    Ok(self.fs.canonicalize(path, &self.realpath_cache)?)
+    if !self.memoize {
+      return Ok(self.fs.canonicalize(path, &self.realpath_cache)?);
+    }
+
+    if let Some(canonical) = self.canonical_paths.get(path.as_os_str()) {
+      return Ok(canonical);
+    }
+
+    let canonical = self.fs.canonicalize(path, &self.realpath_cache)?;
+    self
+      .canonical_paths
+      .insert(path.as_os_str().to_os_string(), canonical.clone());
+    Ok(canonical)
+  }
+
+  /// The memoized ancestor searches for `filename`, if they can be used by a resolver with this
+  /// project root. The first resolver to ask claims the cache; resolvers with other roots skip it.
+  pub(crate) fn ancestor_files(
+    &self,
+    filename: &str,
+    project_root: &Path,
+  ) -> Option<&SharedHashMap<OsString, AncestorFile>> {
+    let memo = match filename {
+      _ if !self.memoize => return None,
+      "package.json" => &self.ancestor_package_json,
+      "tsconfig.json" => &self.ancestor_tsconfig_json,
+      _ => return None,
+    };
+
+    let root = self
+      .ancestor_files_root
+      .get_or_init(|| project_root.to_path_buf());
+    (root.as_os_str() == project_root.as_os_str()).then_some(memo)
   }
 
   pub fn clear(&self) {
@@ -133,6 +201,9 @@ impl Cache {
     self.is_dir_cache.clear();
     self.is_file_cache.clear();
     self.realpath_cache.clear();
+    self.canonical_paths.clear();
+    self.ancestor_package_json.clear();
+    self.ancestor_tsconfig_json.clear();
   }
 
   /// Calling this method before resolving will enable the package deduplication feature.
