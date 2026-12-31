@@ -51,6 +51,10 @@ impl VisitMut for NodeReplacer<'_> {
           return;
         }
 
+        if !matches!(&*id.sym, "__filename" | "__dirname") {
+          return;
+        }
+
         // If the ignore comment is preceeding the replacer then we skip
         if self.comments.with_leading(id.span.lo, |comments| {
           comments
@@ -60,7 +64,7 @@ impl VisitMut for NodeReplacer<'_> {
           return;
         }
 
-        match id.sym.to_string().as_str() {
+        match &*id.sym {
           "__filename" => {
             let path_module_specifier = swc_core::ecma::atoms::Atom::from("path");
             let replace_me_value = swc_core::ecma::atoms::Atom::from("$parcel$filenameReplace");

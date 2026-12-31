@@ -343,6 +343,7 @@ dependencies = [
  "atlaspack_contextual_imports",
  "atlaspack_core",
  "atlaspack_swc_runner",
+ "criterion",
  "data-encoding",
  "dunce",
  "glob-match",

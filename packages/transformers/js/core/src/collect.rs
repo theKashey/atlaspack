@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
-use std::collections::HashMap;
-use std::collections::HashSet;
+
+use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -82,19 +83,20 @@ pub struct Collect {
   pub should_wrap: bool,
   /// local variable binding -> descriptor
   pub imports: BTreeMap<Id, Import>,
-  pub this_exprs: HashMap<Atom, Span>,
+  pub this_exprs: FxHashMap<Atom, Span>,
   /// exported name -> descriptor
   pub exports: BTreeMap<Atom, Export>,
   /// local variable binding -> exported name
-  pub exports_locals: HashMap<Id, Atom>,
+  pub exports_locals: FxHashMap<Id, Atom>,
   /// source of the export-all --> location
   pub exports_all: BTreeMap<Atom, SourceLocation>,
   /// the keys in `imports` that are actually used (referenced), except namespace imports
-  pub used_imports: HashSet<Id>,
-  pub non_static_access: HashMap<Id, Vec<Span>>,
-  pub non_const_bindings: HashMap<Id, Vec<Span>>,
-  pub non_static_requires: HashSet<Atom>,
-  pub wrapped_requires: HashSet<String>,
+  pub used_imports: FxHashSet<Id>,
+  /// Spans are only recorded when bailouts are traced.
+  pub non_static_access: FxHashMap<Id, Vec<Span>>,
+  pub non_const_bindings: FxHashMap<Id, Vec<Span>>,
+  pub non_static_requires: FxHashSet<Atom>,
+  pub wrapped_requires: FxHashSet<String>,
   pub bailouts: Option<Vec<Bailout>>,
   pub is_empty_or_empty_export: bool,
   pub symbols_info: SymbolsInfo,
@@ -168,15 +170,15 @@ impl Collect {
       is_esm: false,
       should_wrap: false,
       imports: BTreeMap::new(),
-      this_exprs: HashMap::new(),
+      this_exprs: FxHashMap::default(),
       exports: BTreeMap::new(),
-      exports_locals: HashMap::new(),
+      exports_locals: FxHashMap::default(),
       exports_all: BTreeMap::new(),
-      used_imports: HashSet::new(),
-      non_static_access: HashMap::new(),
-      non_const_bindings: HashMap::new(),
-      non_static_requires: HashSet::new(),
-      wrapped_requires: HashSet::new(),
+      used_imports: FxHashSet::default(),
+      non_static_access: FxHashMap::default(),
+      non_const_bindings: FxHashMap::default(),
+      non_static_requires: FxHashSet::default(),
+      wrapped_requires: FxHashSet::default(),
       in_module_this: true,
       in_top_level: true,
       in_export_decl: false,
@@ -701,17 +703,17 @@ impl Visit for Collect {
     // if exports, ensure only static member expression
     // if require, could be static access (handle in fold)
 
-    if match_member_expr(node, vec!["module", "exports"], self.unresolved_mark) {
+    if match_member_expr(node, &["module", "exports"], self.unresolved_mark) {
       self.static_cjs_exports = false;
       self.has_cjs_exports = true;
       return;
     }
 
-    if match_member_expr(node, vec!["module", "hot"], self.unresolved_mark) {
+    if match_member_expr(node, &["module", "hot"], self.unresolved_mark) {
       return;
     }
 
-    if match_member_expr(node, vec!["module", "require"], self.unresolved_mark) {
+    if match_member_expr(node, &["module", "require"], self.unresolved_mark) {
       return;
     }
 
@@ -738,7 +740,7 @@ impl Visit for Collect {
 
     match &*node.obj {
       Expr::Member(member) => {
-        if match_member_expr(member, vec!["module", "exports"], self.unresolved_mark) {
+        if match_member_expr(member, &["module", "exports"], self.unresolved_mark) {
           handle_export!();
           return;
         } else {
@@ -763,11 +765,7 @@ impl Visit for Collect {
           self.used_imports.insert(id!(ident));
 
           if match_property_name(node).is_none() {
-            self
-              .non_static_access
-              .entry(id!(ident))
-              .or_default()
-              .push(node.span);
+            self.add_non_static_access(ident, node.span);
           }
         }
 
@@ -856,11 +854,7 @@ impl Visit for Collect {
           }
         }
 
-        self
-          .non_static_access
-          .entry(id!(ident))
-          .or_default()
-          .push(ident.span);
+        self.add_non_static_access(ident, ident.span);
 
         if self.imports.contains_key(&id!(ident)) {
           self.used_imports.insert(id!(ident));
@@ -1040,6 +1034,13 @@ impl Visit for Collect {
 }
 
 impl Collect {
+  fn add_non_static_access(&mut self, ident: &Ident, span: Span) {
+    let spans = self.non_static_access.entry(id!(ident)).or_default();
+    if self.bailouts.is_some() {
+      spans.push(span);
+    }
+  }
+
   pub fn match_require(&self, node: &Expr) -> Option<Atom> {
     match_require(node, self.unresolved_mark, self.ignore_mark)
   }
@@ -1243,6 +1244,8 @@ fn has_binding_identifier(node: &AssignTarget, sym: &Atom, unresolved_mark: Mark
 
 #[cfg(test)]
 mod tests {
+  use std::collections::HashSet;
+
   use crate::esm_export_classifier::{EsmExportClassifier, ExportKind, SymbolInfo};
 
   use super::*;
@@ -1388,14 +1391,20 @@ mod tests {
       let collect = run_collect(input_code);
 
       assert_eq!(map_imports(collect.imports), imports);
-      assert_eq!(collect.non_static_requires, non_static_requires);
+      assert_eq!(
+        collect
+          .non_static_requires
+          .into_iter()
+          .collect::<HashSet<_>>(),
+        non_static_requires
+      );
       assert_eq!(
         map_non_static_access(collect.non_static_access),
         non_static_access
       );
 
       assert_eq!(
-        collect.wrapped_requires,
+        collect.wrapped_requires.into_iter().collect::<HashSet<_>>(),
         HashSet::from([String::from("other")])
       );
     }
@@ -2179,7 +2188,13 @@ output = getExports() === exports && getExports().foo
   #[test]
   fn collects_wrapped_requires() {
     fn assert_wrapped_requires(input_code: &str, wrapped_requires: HashSet<String>) {
-      assert_eq!(run_collect(input_code).wrapped_requires, wrapped_requires);
+      assert_eq!(
+        run_collect(input_code)
+          .wrapped_requires
+          .into_iter()
+          .collect::<HashSet<_>>(),
+        wrapped_requires
+      );
     }
 
     assert_wrapped_requires(
@@ -2292,14 +2307,14 @@ output = getExports() === exports && getExports().foo
     map
   }
 
-  fn map_non_static_access(non_static_access: HashMap<Id, Vec<Span>>) -> HashSet<Atom> {
+  fn map_non_static_access(non_static_access: FxHashMap<Id, Vec<Span>>) -> HashSet<Atom> {
     non_static_access
       .into_keys()
       .map(|key| key.0)
       .collect::<HashSet<Atom>>()
   }
 
-  fn map_used_imports(set: HashSet<Id>) -> HashSet<Atom> {
+  fn map_used_imports(set: FxHashSet<Id>) -> HashSet<Atom> {
     set.into_iter().map(|x| x.0).collect()
   }
 

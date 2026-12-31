@@ -19,7 +19,7 @@ pub fn is_unresolved(ident: &Ident, unresolved_mark: Mark) -> bool {
   ident.ctxt.outer() == unresolved_mark
 }
 
-pub fn match_member_expr(expr: &ast::MemberExpr, idents: Vec<&str>, unresolved_mark: Mark) -> bool {
+pub fn match_member_expr(expr: &ast::MemberExpr, idents: &[&str], unresolved_mark: Mark) -> bool {
   use ast::Expr;
   use ast::Lit;
   use ast::MemberProp;
@@ -28,8 +28,11 @@ pub fn match_member_expr(expr: &ast::MemberExpr, idents: Vec<&str>, unresolved_m
   let mut member = expr;
   let mut idents = idents;
 
-  while idents.len() > 1 {
-    let expected = idents.pop().unwrap();
+  while let [rest @ .., expected] = idents
+    && !rest.is_empty()
+  {
+    let expected = *expected;
+    idents = rest;
     let prop = match &member.prop {
       MemberProp::Computed(comp) => {
         if let Expr::Lit(Lit::Str(Str { value: sym, .. })) = comp.expr.as_ref() {
@@ -49,9 +52,7 @@ pub fn match_member_expr(expr: &ast::MemberExpr, idents: Vec<&str>, unresolved_m
     match &*member.obj {
       Expr::Member(m) => member = m,
       Expr::Ident(id) => {
-        return idents.len() == 1
-          && id.sym == idents.pop().unwrap()
-          && is_unresolved(id, unresolved_mark);
+        return idents.len() == 1 && id.sym == idents[0] && is_unresolved(id, unresolved_mark);
       }
       _ => return false,
     }
@@ -170,7 +171,7 @@ pub fn match_require(node: &ast::Expr, unresolved_mark: Mark, ignore_mark: Mark)
           None
         }
         Expr::Member(member) => {
-          if match_member_expr(member, vec!["module", "require"], unresolved_mark)
+          if match_member_expr(member, &["module", "require"], unresolved_mark)
             && let Some(arg) = call.args.first()
           {
             return match_str(&arg.expr).map(|(name, _)| name);

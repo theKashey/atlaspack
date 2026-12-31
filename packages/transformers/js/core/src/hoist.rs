@@ -4,6 +4,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 
 use indexmap::IndexMap;
+use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use serde::Serialize;
 use swc_core::common::DUMMY_SP;
@@ -130,6 +131,10 @@ struct Hoist<'a> {
   in_function_scope: bool,
   diagnostics: Vec<Diagnostic>,
   unresolved_mark: Mark,
+  /// Mangled names are requested once per reference, so they are cached per symbol.
+  var_names: FxHashMap<Atom, Atom>,
+  export_names: FxHashMap<Atom, Atom>,
+  import_names: FxHashMap<(Atom, Atom), Atom>,
 }
 
 /// Data pertaining to mangled identifiers replacing import and export statements
@@ -353,6 +358,9 @@ impl<'a> Hoist<'a> {
       in_function_scope: false,
       diagnostics: vec![],
       unresolved_mark,
+      var_names: FxHashMap::default(),
+      export_names: FxHashMap::default(),
+      import_names: FxHashMap::default(),
     }
   }
 
@@ -363,7 +371,7 @@ impl<'a> Hoist<'a> {
       re_exports: self.re_exports,
       self_references: self.self_references,
       dynamic_imports: self.dynamic_imports,
-      wrapped_requires: self.collect.wrapped_requires.clone(),
+      wrapped_requires: self.collect.wrapped_requires.iter().cloned().collect(),
       static_cjs_exports: self.collect.static_cjs_exports,
       has_cjs_exports: self.collect.has_cjs_exports,
       is_esm: self.collect.is_esm,
@@ -831,12 +839,12 @@ impl Fold for Hoist<'_> {
       }
       Expr::Member(member) => {
         if !self.collect.should_wrap {
-          if match_member_expr(&member, vec!["module", "exports"], self.unresolved_mark) {
+          if match_member_expr(&member, &["module", "exports"], self.unresolved_mark) {
             self.self_references.insert("*".into());
             return Expr::Ident(self.get_export_ident(member.span, &"*".into()));
           }
 
-          if match_member_expr(&member, vec!["module", "hot"], self.unresolved_mark) {
+          if match_member_expr(&member, &["module", "hot"], self.unresolved_mark) {
             return Expr::Lit(Lit::Null(Null { span: member.span }));
           }
         }
@@ -920,7 +928,7 @@ impl Fold for Hoist<'_> {
             // module.exports.foo -> $id$export$foo
             if self.collect.static_cjs_exports
               && !self.collect.should_wrap
-              && match_member_expr(mem, vec!["module", "exports"], self.unresolved_mark)
+              && match_member_expr(mem, &["module", "exports"], self.unresolved_mark)
             {
               self.self_references.insert(key.clone());
               return Expr::Ident(self.get_export_ident(member.span, &key));
@@ -1163,7 +1171,12 @@ impl Fold for Hoist<'_> {
       && !is_unresolved(&node, self.unresolved_mark)
       && !self.collect.should_wrap
     {
-      let new_name: Atom = format!("${}$var${}", self.module_id, node.sym).into();
+      let module_id = self.module_id;
+      let new_name = self
+        .var_names
+        .entry(node.sym.clone())
+        .or_insert_with_key(|sym| format!("${}$var${}", module_id, sym).into())
+        .clone();
       return Ident::new(new_name, node.span, node.ctxt);
     }
 
@@ -1176,7 +1189,7 @@ impl Fold for Hoist<'_> {
     }
 
     if let AssignTarget::Simple(SimpleAssignTarget::Member(member)) = &node.left {
-      if match_member_expr(member, vec!["module", "exports"], self.unresolved_mark) {
+      if match_member_expr(member, &["module", "exports"], self.unresolved_mark) {
         let ident = BindingIdent::from(self.get_export_ident(member.span, &"*".into()));
         return AssignExpr {
           span: node.span,
@@ -1188,7 +1201,7 @@ impl Fold for Hoist<'_> {
 
       let is_cjs_exports = match &*member.obj {
         Expr::Member(member) => {
-          match_member_expr(member, vec!["module", "exports"], self.unresolved_mark)
+          match_member_expr(member, &["module", "exports"], self.unresolved_mark)
         }
         Expr::Ident(ident) => {
           &*ident.sym == "exports" && is_unresolved(ident, self.unresolved_mark)
@@ -1311,18 +1324,25 @@ impl Hoist<'_> {
       })));
   }
 
-  fn get_import_name(&self, source: &Atom, local: &Atom) -> Atom {
-    if local == "*" {
-      format!("${}$import${:x}", self.module_id, hash!(source)).into()
-    } else {
-      format!(
-        "${}$import${:x}${:x}",
-        self.module_id,
-        hash!(source),
-        hash!(local)
-      )
-      .into()
-    }
+  fn get_import_name(&mut self, source: &Atom, local: &Atom) -> Atom {
+    let module_id = self.module_id;
+    self
+      .import_names
+      .entry((source.clone(), local.clone()))
+      .or_insert_with_key(|(source, local)| {
+        if local == "*" {
+          format!("${}$import${:x}", module_id, hash!(source)).into()
+        } else {
+          format!(
+            "${}$import${:x}${:x}",
+            module_id,
+            hash!(source),
+            hash!(local)
+          )
+          .into()
+        }
+      })
+      .clone()
   }
 
   fn get_import_ident(
@@ -1352,11 +1372,18 @@ impl Hoist<'_> {
   }
 
   fn get_export_ident(&mut self, span: Span, exported: &Atom) -> Ident {
-    let new_name: Atom = if exported == "*" {
-      format!("${}$exports", self.module_id).into()
-    } else {
-      format!("${}$export${:x}", self.module_id, hash!(exported)).into()
-    };
+    let module_id = self.module_id;
+    let new_name = self
+      .export_names
+      .entry(exported.clone())
+      .or_insert_with_key(|exported| {
+        if exported == "*" {
+          format!("${}$exports", module_id).into()
+        } else {
+          format!("${}$export${:x}", module_id, hash!(exported)).into()
+        }
+      })
+      .clone();
 
     let is_esm = matches!(
       self.collect.exports.get(exported),
