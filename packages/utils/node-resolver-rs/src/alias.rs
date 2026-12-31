@@ -265,6 +265,8 @@ mod tests {
 
   #[test]
   fn literal_globs_only_match_identical_paths() {
+    use pretty_assertions::assert_eq;
+
     let globs = [
       "foo",
       "foo/bar",

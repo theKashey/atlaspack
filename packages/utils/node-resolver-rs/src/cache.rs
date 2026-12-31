@@ -36,11 +36,14 @@ pub struct Cache {
   is_file_cache: SharedHashMap<OsString, bool>,
   realpath_cache: FileSystemRealPathCache,
   canonical_paths: SharedHashMap<OsString, PathBuf>,
-  /// Nearest `package.json` and `tsconfig.json` above a directory, keyed by that directory. The
-  /// search stops at the project root, so entries are only valid for `ancestor_files_root`.
+  /// Nearest `package.json` and `tsconfig.json` above a directory, keyed by that directory. Like
+  /// the `is_file` cache they are derived from, entries assume files do not change until `clear`
+  /// is called between builds. The search stops at the project root, so entries are only valid
+  /// for `ancestor_files_root`.
   ancestor_package_json: SharedHashMap<OsString, AncestorFile>,
   ancestor_tsconfig_json: SharedHashMap<OsString, AncestorFile>,
   ancestor_files_root: OnceLock<PathBuf>,
+  /// Disabled in tests to compare memoized and unmemoized results.
   memoize: bool,
 }
 

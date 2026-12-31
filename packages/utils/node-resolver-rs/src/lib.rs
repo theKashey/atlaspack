@@ -303,7 +303,8 @@ impl<'a> Resolver<'a> {
     invalidations: &Invalidations,
   ) -> Option<PathBuf> {
     // The nearest package.json is looked up several times per resolution, and the same searches
-    // repeat for every file in a directory, so they are memoized.
+    // repeat for every file in a directory, so they are memoized. A memoized result records the
+    // same invalidations as a fresh search.
     let memo = self.cache.ancestor_files(filename, &self.project_root);
     let result = match memo.and_then(|memo| memo.get(from.as_os_str())) {
       Some(result) => result,
@@ -1505,6 +1506,8 @@ mod tests {
 
   #[test]
   fn memoized_lookups_match_unmemoized_lookups() {
+    use pretty_assertions::assert_eq;
+
     let cases = [
       ("./a.cjs", "ts-extensions/index.ts"),
       ("./a.js", "ts-extensions/index.js"),
@@ -1620,6 +1623,36 @@ mod tests {
         }
       }
     }
+  }
+
+  #[test]
+  fn cache_clear_resets_memoized_ancestor_files() {
+    use assert_fs::prelude::*;
+    use pretty_assertions::assert_eq;
+
+    // In watch mode the cache is cleared between builds, and files created in between must be
+    // found by the next build.
+    let dir = assert_fs::TempDir::new().unwrap();
+    dir.child("package.json").write_str("{}").unwrap();
+    dir.child("a/b/index.js").write_str("").unwrap();
+    let root = dir.path().to_path_buf();
+    let from = root.join("a/b");
+    let resolver = Resolver::atlaspack(
+      root.clone().into(),
+      CacheCow::Owned(Cache::new(Arc::new(OsFileSystem))),
+    );
+    let find =
+      |filename: &str| resolver.find_ancestor_file(&from, filename, &Invalidations::default());
+
+    assert_eq!(find("package.json"), Some(root.join("package.json")));
+    assert_eq!(find("tsconfig.json"), None);
+
+    dir.child("a/package.json").write_str("{}").unwrap();
+    dir.child("a/b/tsconfig.json").write_str("{}").unwrap();
+    resolver.cache.clear();
+
+    assert_eq!(find("package.json"), Some(root.join("a/package.json")));
+    assert_eq!(find("tsconfig.json"), Some(root.join("a/b/tsconfig.json")));
   }
 
   #[test]
