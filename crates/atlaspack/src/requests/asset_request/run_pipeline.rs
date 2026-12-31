@@ -132,6 +132,8 @@ async fn run_transformers(
       return NodejsRpcTransformerPlugin::transform_batch(&batch, asset, original_asset_type).await;
     }
   }
+  #[cfg(not(feature = "nodejs"))]
+  let _ = original_asset_type;
 
   Ok((transformers[0].transform(asset).await?, 1))
 }
