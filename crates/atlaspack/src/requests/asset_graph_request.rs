@@ -58,12 +58,21 @@ impl Request for AssetGraphRequest {
       ReusedAssetGraphResult::Reused(result) => Ok(result),
       ReusedAssetGraphResult::NeedsFullRebuild(changed_requests) => {
         tracing::info!("Incremental asset graph reuse not possible, building full asset graph");
-        AssetGraphBuilder::new(
+        let builder = AssetGraphBuilder::new(
           request_context,
           self.prev_asset_graph.clone(),
           changed_requests,
-        )
-        .build()
+        );
+
+        // The builder blocks while it waits for the results of the requests it queues, which run
+        // as tasks on this runtime. With a single worker that deadlocks, so the builder moves to
+        // the blocking pool. Otherwise it keeps its worker: when the workers already occupy every
+        // core, an extra thread for the builder competes with them and slows the build down.
+        if tokio::runtime::Handle::current().metrics().num_workers() > 1 {
+          builder.build()
+        } else {
+          tokio::task::spawn_blocking(move || builder.build()).await?
+        }
       }
     }
   }
@@ -846,12 +855,14 @@ mod incremental_tests;
 mod tests {
   use std::path::{Path, PathBuf};
   use std::sync::Arc;
+  use std::time::Duration;
 
   use atlaspack_core::asset_graph::{AssetGraph, AssetGraphNode};
   use atlaspack_core::types::{AtlaspackOptions, Code};
   use atlaspack_filesystem::FileSystem;
   use atlaspack_filesystem::in_memory_file_system::InMemoryFileSystem;
 
+  use crate::request_tracker::RequestTracker;
   use crate::requests::{AssetGraphRequest, RequestResult};
   use crate::test_utils::{RequestTrackerTestOptions, request_tracker};
 
@@ -995,6 +1006,85 @@ mod tests {
 
   #[tokio::test(flavor = "multi_thread")]
   async fn test_asset_graph_request_with_a_couple_of_entries() {
+    let (mut request_tracker, temporary_dir) = couple_of_entries_request_tracker();
+
+    let asset_graph_request = AssetGraphRequest {
+      prev_asset_graph: None,
+      incrementally_bundled_assets: None,
+    };
+    let result = request_tracker
+      .run_request(asset_graph_request)
+      .await
+      .expect("Failed to run asset graph request");
+    let RequestResult::AssetGraph(asset_graph_request_result) = result.as_ref() else {
+      unreachable!("Got invalid result");
+    };
+
+    // Entry, 2 assets + helpers file
+    assert_eq!(asset_graph_request_result.graph.get_assets().count(), 4);
+    // Entry, entry to assets (2), assets to helpers (2)
+    assert_eq!(
+      asset_graph_request_result.graph.get_dependencies().count(),
+      5
+    );
+
+    let first_asset =
+      get_first_asset(&asset_graph_request_result.graph).expect("No assets in graph");
+
+    assert_eq!(first_asset.file_path, temporary_dir.join("entry.js"));
+  }
+
+  /// The asset graph builder blocks while it waits on request results, and the requests
+  /// themselves run as tasks on the same runtime.
+  #[test]
+  fn test_asset_graph_request_completes_on_a_single_worker_runtime() {
+    use pretty_assertions::assert_eq;
+
+    assert_eq!(build_couple_of_entries_with_workers(1), (4, 5));
+  }
+
+  #[test]
+  fn test_asset_graph_request_completes_on_a_two_worker_runtime() {
+    use pretty_assertions::assert_eq;
+
+    assert_eq!(build_couple_of_entries_with_workers(2), (4, 5));
+  }
+
+  /// Returns the asset and dependency counts, failing instead of hanging if the build never ends.
+  fn build_couple_of_entries_with_workers(workers: usize) -> (usize, usize) {
+    let (tx, rx) = std::sync::mpsc::channel();
+
+    std::thread::spawn(move || {
+      let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()
+        .unwrap();
+
+      let counts = runtime.block_on(async {
+        let (mut request_tracker, _) = couple_of_entries_request_tracker();
+        let result = request_tracker
+          .run_request(AssetGraphRequest::default())
+          .await
+          .expect("Failed to run asset graph request");
+        let RequestResult::AssetGraph(asset_graph_request_result) = result.as_ref() else {
+          unreachable!("Got invalid result");
+        };
+
+        (
+          asset_graph_request_result.graph.get_assets().count(),
+          asset_graph_request_result.graph.get_dependencies().count(),
+        )
+      });
+
+      let _ = tx.send(counts);
+    });
+
+    rx.recv_timeout(Duration::from_secs(60))
+      .unwrap_or_else(|_| panic!("Asset graph request did not complete with {workers} workers"))
+  }
+
+  fn couple_of_entries_request_tracker() -> (RequestTracker, PathBuf) {
     #[cfg(not(target_os = "windows"))]
     let temporary_dir = PathBuf::from("/atlaspack_tests");
     #[cfg(target_os = "windows")]
@@ -1039,7 +1129,7 @@ mod tests {
 
     setup_core_modules(&fs, &core_path);
 
-    let mut request_tracker = request_tracker(RequestTrackerTestOptions {
+    let request_tracker = request_tracker(RequestTrackerTestOptions {
       fs: Arc::new(fs),
       atlaspack_options: AtlaspackOptions {
         core_path,
@@ -1051,30 +1141,7 @@ mod tests {
       ..RequestTrackerTestOptions::default()
     });
 
-    let asset_graph_request = AssetGraphRequest {
-      prev_asset_graph: None,
-      incrementally_bundled_assets: None,
-    };
-    let result = request_tracker
-      .run_request(asset_graph_request)
-      .await
-      .expect("Failed to run asset graph request");
-    let RequestResult::AssetGraph(asset_graph_request_result) = result.as_ref() else {
-      unreachable!("Got invalid result");
-    };
-
-    // Entry, 2 assets + helpers file
-    assert_eq!(asset_graph_request_result.graph.get_assets().count(), 4);
-    // Entry, entry to assets (2), assets to helpers (2)
-    assert_eq!(
-      asset_graph_request_result.graph.get_dependencies().count(),
-      5
-    );
-
-    let first_asset =
-      get_first_asset(&asset_graph_request_result.graph).expect("No assets in graph");
-
-    assert_eq!(first_asset.file_path, temporary_dir.join("entry.js"));
+    (request_tracker, temporary_dir)
   }
 
   fn setup_core_modules(fs: &InMemoryFileSystem, core_path: &Path) {

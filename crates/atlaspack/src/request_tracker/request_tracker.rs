@@ -98,27 +98,14 @@ impl RequestTracker {
   /// ## Multi-threading
   /// Sub-requests may be queued from this initial `request` using
   /// [`RunRequestContext::queue_request`].
-  /// All sub-requests will run on separate tasks on a thread-pool.
+  /// All sub-requests will run on separate tasks on the tokio runtime.
   ///
-  /// A request may use the channel passed into  [`RunRequestContext::queue_request`] to wait for
-  /// results from sub-requests.
+  /// A request may use the channel passed into [`RunRequestContext::queue_request`] to wait for
+  /// results from sub-requests, or await [`RunRequestContext::execute_request`].
   ///
-  /// Because threads will be blocked by waiting on sub-requests, the system may stall if the thread
-  /// pool runs out of threads. For the same reason, the number of threads must always be greater
-  /// than 1. For this reason the minimum number of threads our thread-pool uses is 4.
-  ///
-  /// There are multiple ways we can fix this in our implementation:
-  /// * Use async, so we get cooperative multi-threading and don't need to worry about this
-  /// * Whenever we block a thread, block using recv_timeout and then use [`rayon::yield_now`] so
-  ///   other tasks get a chance to tick on our thread-pool. This is a very poor implementation of
-  ///   the cooperative threading behaviours async will grant us.
-  /// * Don't use rayon for multi-threading here and use a custom thread-pool implementation which
-  ///   ensures we always have more threads than concurrently running requests
-  /// * Run requests that need to spawn multithreaded sub-requests on the main-thread
-  ///   - That is, introduce a new `MainThreadRequest` trait, which is able to enqueue requests,
-  ///     these will run on the main-thread, therefore it'll be simpler to implement queueing
-  ///     without stalls and locks/channels
-  ///   - For non-main-thread requests, do not allow enqueueing of sub-requests
+  /// A request that blocks its thread while waiting on that channel takes a runtime worker away
+  /// from its own sub-requests, and deadlocks a runtime with a single worker. On such runtimes,
+  /// run the blocking loop with `tokio::task::spawn_blocking`, as the asset graph request does.
   pub async fn run_request(&mut self, request: impl Request) -> anyhow::Result<Arc<RequestResult>> {
     let request_id = request.id();
     let (tx, rx) = std::sync::mpsc::channel();
