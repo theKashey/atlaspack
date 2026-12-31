@@ -132,6 +132,7 @@ export class ScopeHoistingPackager {
     getFeatureFlag('applyScopeHoistingImprovementV2') ||
     getFeatureFlag('applyScopeHoistingImprovement');
   referencedAssetsCache: Map<string, Set<Asset>> = new Map();
+  shouldBundleQueueCache: Map<string, boolean> = new Map();
 
   constructor(
     options: PluginOptions,
@@ -352,6 +353,15 @@ export class ScopeHoistingPackager {
   }
 
   shouldBundleQueue(bundle: NamedBundle): boolean {
+    let cached = this.shouldBundleQueueCache.get(bundle.id);
+    if (cached == null) {
+      cached = this.computeShouldBundleQueue(bundle);
+      this.shouldBundleQueueCache.set(bundle.id, cached);
+    }
+    return cached;
+  }
+
+  computeShouldBundleQueue(bundle: NamedBundle): boolean {
     let referencingBundles = this.bundleGraph.getReferencingBundles(bundle);
     let hasHtmlReference = referencingBundles.some((b) => b.type === 'html');
 

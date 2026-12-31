@@ -110,6 +110,14 @@ type SerializedBundleGraph = {
   conditions: Map<string, Condition>;
 };
 
+const SYMBOL_RESOLUTION_CACHE_BUNDLES = 64;
+const REEXPORT_LOOKUP_MIN_DEPENDENCIES = 4;
+
+type ReexportLookup = {
+  deps: Array<Dependency>;
+  byLocal: Map<Symbol | undefined, {dependencyIndex: number; symbol: Symbol}>;
+};
+
 function makeReadOnlySet<T>(set: Set<T>): ReadonlySet<T> {
   return new Proxy(set, {
     get(target: Set<T>, property: string) {
@@ -156,6 +164,13 @@ export default class BundleGraph {
   _contentHashVisited: Uint32Array = new Uint32Array(0);
   _contentHashContained: Uint32Array = new Uint32Array(0);
   _contentHashEpoch: number = 0;
+  /** Symbol resolutions by bundle id, then asset id and symbol. See enableReadOnlyCaches. */
+  _symbolResolutionCache: Map<
+    string,
+    Map<string, InternalSymbolResolution>
+  > | null = null;
+  /** See _getReexportLookup. */
+  _reexportLookupCache: Map<string, ReexportLookup | null> | null = null;
 
   constructor({
     graph,
@@ -1636,117 +1651,117 @@ export default class BundleGraph {
     return null;
   }
 
+  /**
+   * Returns the assets in `bundle` that are referenced from outside it: the
+   * fast-check cases, plus assets whose incoming dependency is contained in a
+   * bundle reachable from `bundle`'s siblings (same type and context) that
+   * does not itself contain the asset.
+   */
   getReferencedAssets(bundle: Bundle): Set<Asset> {
+    let graph = this._graph;
     let referencedAssets = new Set<Asset>();
 
-    // Build a map of all assets in this bundle with their dependencies
-    // This allows us to check all assets in a single traversal
-    let assetDependenciesMap = new Map<Asset, Array<Dependency>>();
+    // Assets that fail the fast checks, with the node ids of their incoming
+    // dependencies.
+    let candidates: Array<{
+      asset: Asset;
+      assetNodeId: NodeId;
+      dependencyNodeIds: Array<NodeId>;
+    }> = [];
 
     this.traverseAssets(bundle, (asset) => {
-      // Always do fast checks (no caching)
-      let fastCheckResult = this.isAssetReferencedFastCheck(bundle, asset);
-
-      if (fastCheckResult === true) {
+      if (this.isAssetReferencedFastCheck(bundle, asset) === true) {
         referencedAssets.add(asset);
         return;
       }
 
-      // Fast checks failed (fastCheckResult === null), need expensive computation
-      // Check if it's actually referenced via traversal
+      let assetNodeId = graph.getNodeIdByContentKey(asset.id);
+      let dependencyNodeIds = graph
+        .getNodeIdsConnectedTo(assetNodeId)
+        .filter((id) => graph.getNode(id)?.type === 'dependency');
 
-      // Store dependencies for later batch checking
-      let dependencies = this._graph
-        .getNodeIdsConnectedTo(
-          nullthrows(this._graph.getNodeIdByContentKey(asset.id)),
-        )
-        .map((id) => nullthrows(this._graph.getNode(id)))
-        .filter((node) => node.type === 'dependency')
-        .map((node) => {
-          invariant(node.type === 'dependency');
-          return node.value;
-        });
-
-      if (dependencies.length > 0) {
-        assetDependenciesMap.set(asset, dependencies);
+      if (dependencyNodeIds.length > 0) {
+        candidates.push({asset, assetNodeId, dependencyNodeIds});
       }
     });
 
-    // If no assets need the expensive check, return early
-    if (assetDependenciesMap.size === 0) {
+    if (candidates.length === 0) {
       return referencedAssets;
     }
 
-    // Get the assets we need to check once
-    let assetsToCheck = Array.from(assetDependenciesMap.keys());
+    // A referencing bundle must be reachable (via bundle/references edges) from
+    // a bundle in one of this bundle's groups. Rather than walking everything
+    // reachable from those siblings, walk up from the (few) bundles that
+    // contain each candidate's incoming dependencies.
+    let siblingNodeIds: Set<NodeId> = new Set();
+    for (let bundleGroup of this.getBundleGroupsContainingBundle(bundle)) {
+      for (let sibling of this.getBundlesInBundleGroup(bundleGroup, {
+        includeInline: true,
+      })) {
+        siblingNodeIds.add(graph.getNodeIdByContentKey(sibling.id));
+      }
+    }
+    let context = fromEnvironmentId(bundle.env).context;
+    let bundleEdgeTypes = [
+      bundleGraphEdgeTypes.bundle,
+      bundleGraphEdgeTypes.references,
+    ];
+    let isReferencingBundle: Map<NodeId, boolean> = new Map();
+    let checkReferencingBundle = (bundleNodeId: NodeId): boolean => {
+      let result = isReferencingBundle.get(bundleNodeId);
+      if (result != null) {
+        return result;
+      }
 
-    // Helper function to check if all assets from assetDependenciesMap are in referencedAssets
-    const allAssetsReferenced = (): boolean =>
-      assetsToCheck.length <= referencedAssets.size &&
-      assetsToCheck.every((asset) => referencedAssets.has(asset));
+      result = false;
+      let node = nullthrows(graph.getNode(bundleNodeId));
+      if (
+        node.type === 'bundle' &&
+        node.value.id !== bundle.id &&
+        node.value.type === bundle.type &&
+        fromEnvironmentId(node.value.env).context === context
+      ) {
+        graph.traverseAncestors(
+          bundleNodeId,
+          (nodeId, _, actions) => {
+            if (siblingNodeIds.has(nodeId)) {
+              result = true;
+              actions.stop();
+            }
+          },
+          bundleEdgeTypes,
+        );
+      }
 
-    // Do ONE traversal to check all remaining assets
-    // We can share visitedBundles across all assets because we check every asset
-    // against every visited bundle, which matches the original per-asset behavior
-    let siblingBundles = new Set(
-      this.getBundleGroupsContainingBundle(bundle).flatMap((bundleGroup) =>
-        this.getBundlesInBundleGroup(bundleGroup, {includeInline: true}),
-      ),
-    );
+      isReferencingBundle.set(bundleNodeId, result);
+      return result;
+    };
 
-    let visitedBundles: Set<Bundle> = new Set();
+    for (let {asset, assetNodeId, dependencyNodeIds} of candidates) {
+      let isReferenced = false;
+      for (let dependencyNodeId of dependencyNodeIds) {
+        graph.forEachNodeIdConnectedTo(
+          dependencyNodeId,
+          (bundleNodeId) => {
+            if (
+              checkReferencingBundle(bundleNodeId) &&
+              !graph.hasEdge(
+                bundleNodeId,
+                assetNodeId,
+                bundleGraphEdgeTypes.contains,
+              )
+            ) {
+              isReferenced = true;
+              return true;
+            }
+          },
+          bundleGraphEdgeTypes.contains,
+        );
 
-    // Single traversal from all referencers
-    for (let referencer of siblingBundles) {
-      this.traverseBundles((descendant, _, actions) => {
-        if (descendant.id === bundle.id) {
-          return;
+        if (isReferenced) {
+          referencedAssets.add(asset);
+          break;
         }
-
-        if (visitedBundles.has(descendant)) {
-          actions.skipChildren();
-          return;
-        }
-
-        visitedBundles.add(descendant);
-
-        if (
-          descendant.type !== bundle.type ||
-          fromEnvironmentId(descendant.env).context !==
-            fromEnvironmentId(bundle.env).context
-        ) {
-          // Don't skip children - they might be the right type!
-          return;
-        }
-
-        // Check ALL assets at once in this descendant bundle
-        for (let [asset, dependencies] of assetDependenciesMap) {
-          // Skip if already marked as referenced
-          if (referencedAssets.has(asset)) {
-            continue;
-          }
-
-          // Check if this descendant bundle references the asset
-          if (
-            !this.bundleHasAsset(descendant, asset) &&
-            dependencies.some((dependency) =>
-              this.bundleHasDependency(descendant, dependency),
-            )
-          ) {
-            referencedAssets.add(asset);
-          }
-        }
-
-        // If all assets from assetDependenciesMap are now marked as referenced, we can stop early
-        if (allAssetsReferenced()) {
-          actions.stop();
-          return;
-        }
-      }, referencer);
-
-      // If all assets from assetDependenciesMap are referenced, no need to check more sibling bundles
-      if (allAssetsReferenced()) {
-        break;
       }
     }
 
@@ -2245,7 +2260,79 @@ export default class BundleGraph {
     return this._graph.filteredTraverse(filter, visit, bundleNodeId);
   }
 
+  /**
+   * Enables caching of query results that only hold while the graph is not
+   * mutated, e.g. in packager workers, which get their own copy of the graph.
+   */
+  enableReadOnlyCaches() {
+    this._symbolResolutionCache ??= new Map();
+    this._reexportLookupCache ??= new Map();
+  }
+
+  /**
+   * For assets with several dependencies (e.g. barrel files), the dependencies
+   * and, for each local name, the last dependency and symbol that reexport it.
+   * Only available with read-only caches.
+   */
+  _getReexportLookup(asset: Asset): ReexportLookup | null {
+    let cache = this._reexportLookupCache;
+    if (cache == null) {
+      return null;
+    }
+
+    let lookup = cache.get(asset.id);
+    if (lookup === undefined) {
+      lookup = null;
+      let deps = this.getDependencies(asset);
+      if (deps.length >= REEXPORT_LOOKUP_MIN_DEPENDENCIES) {
+        let byLocal: ReexportLookup['byLocal'] = new Map();
+        for (let i = 0; i < deps.length; i++) {
+          let depSymbols = deps[i].symbols;
+          if (depSymbols) {
+            for (let [symbol, {local}] of depSymbols) {
+              byLocal.set(local, {dependencyIndex: i, symbol});
+            }
+          }
+        }
+        lookup = {deps, byLocal};
+      }
+      cache.set(asset.id, lookup);
+    }
+    return lookup;
+  }
+
   getSymbolResolution(
+    asset: Asset,
+    symbol: Symbol,
+    boundary?: Bundle | null,
+  ): InternalSymbolResolution {
+    let cache = this._symbolResolutionCache;
+    if (cache == null) {
+      return this._getSymbolResolution(asset, symbol, boundary);
+    }
+
+    let boundaryId = boundary?.id ?? '';
+    let boundaryCache = cache.get(boundaryId);
+    if (boundaryCache == null) {
+      // Bundles are packaged a few at a time, so only keep the most recent
+      // ones to bound memory use.
+      if (cache.size >= SYMBOL_RESOLUTION_CACHE_BUNDLES) {
+        cache.delete(cache.keys().next().value as string);
+      }
+      boundaryCache = new Map();
+      cache.set(boundaryId, boundaryCache);
+    }
+
+    let key = asset.id + ':' + symbol;
+    let result = boundaryCache.get(key);
+    if (result == null) {
+      result = this._getSymbolResolution(asset, symbol, boundary);
+      boundaryCache.set(key, result);
+    }
+    return result;
+  }
+
+  _getSymbolResolution(
     asset: Asset,
     symbol: Symbol,
     boundary?: Bundle | null,
@@ -2265,19 +2352,33 @@ export default class BundleGraph {
     let found = false;
     let nonStaticDependency = false;
     let skipped = false;
-    let deps = this.getDependencies(asset).reverse();
+    let reexports = this._getReexportLookup(asset);
+    let deps = reexports?.deps ?? this.getDependencies(asset);
     let potentialResults = [];
-    for (let dep of deps) {
+    for (let i = deps.length - 1; i >= 0; i--) {
+      let dep = deps[i];
       let depSymbols = dep.symbols;
       if (!depSymbols) {
         nonStaticDependency = true;
         continue;
       }
-      // If this is a re-export, find the original module.
-      let symbolLookup = new Map(
-        [...depSymbols].map(([key, val]: [any, any]) => [val.local, key]),
-      );
-      let depSymbol = symbolLookup.get(identifier);
+      // If this is a re-export, find the original module. The last export
+      // with a matching local wins.
+      let depSymbol;
+      if (reexports != null) {
+        // The loop always ends at the first match, which is the last
+        // dependency that has one.
+        let match = reexports.byLocal.get(identifier);
+        if (match != null && match.dependencyIndex === i) {
+          depSymbol = match.symbol;
+        }
+      } else {
+        for (let [key, val] of depSymbols) {
+          if (val.local === identifier) {
+            depSymbol = key;
+          }
+        }
+      }
       if (depSymbol != null) {
         let resolved = this.getResolvedAsset(dep, boundary);
         if (!resolved || resolved.id === asset.id) {

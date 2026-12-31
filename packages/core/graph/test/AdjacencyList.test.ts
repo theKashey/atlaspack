@@ -478,6 +478,48 @@ describe('AdjacencyList', () => {
     });
   });
 
+  describe('forEachConnectedNodeIdInReverse', () => {
+    it('visits the deduplicated getNodeIdsConnectedFrom/To lists in reverse', () => {
+      const graph = new AdjacencyList();
+      const nodes = Array.from({length: 30}, () => graph.addNode());
+      let seed = 7;
+      const rand = (n: number) => {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        return seed % n;
+      };
+      for (let i = 0; i < 300; i++) {
+        graph.addEdge(nodes[rand(30)], nodes[rand(30)], 1 + rand(4));
+      }
+
+      const types: Array<any> = [1, 3, [2, 4], [4, 1, 3], -1];
+      for (const node of nodes) {
+        for (const type of types) {
+          for (const inbound of [false, true]) {
+            const expected = inbound
+              ? graph.getNodeIdsConnectedTo(node, type)
+              : graph.getNodeIdsConnectedFrom(node, type);
+            const actual: Array<number> = [];
+            graph.forEachConnectedNodeIdInReverse(
+              node,
+              inbound,
+              (id) => {
+                actual.push(id);
+              },
+              type,
+            );
+            // Duplicates only differ in position after the first occurrence
+            // in forward order, which is the last one in reverse order.
+            const dedupedForward: Array<number> = [];
+            for (const id of actual.reverse()) {
+              if (!dedupedForward.includes(id)) dedupedForward.push(id);
+            }
+            assert.deepEqual(dedupedForward, expected);
+          }
+        }
+      }
+    });
+  });
+
   describe('deserialize', function () {
     this.timeout(10000);
 

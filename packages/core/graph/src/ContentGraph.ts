@@ -76,18 +76,21 @@ export default class ContentGraph<
     }
   }
 
+  // These are hot, so the error message is only built on failure.
   getContentKeyByNodeId(nodeId: NodeId): ContentKey {
-    return nullthrows(
-      this._nodeIdToContentKey.get(nodeId),
-      `Expected node id ${nodeId} to exist`,
-    );
+    let contentKey = this._nodeIdToContentKey.get(nodeId);
+    if (contentKey == null) {
+      throw new Error(`Expected node id ${nodeId} to exist`);
+    }
+    return contentKey;
   }
 
   getNodeIdByContentKey(contentKey: ContentKey): NodeId {
-    return nullthrows(
-      this._contentKeyToNodeId.get(contentKey),
-      `Expected content key ${contentKey} to exist`,
-    );
+    let nodeId = this._contentKeyToNodeId.get(contentKey);
+    if (nodeId == null) {
+      throw new Error(`Expected content key ${contentKey} to exist`);
+    }
+    return nodeId;
   }
 
   hasContentKey(contentKey: ContentKey): boolean {

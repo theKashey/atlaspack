@@ -30,24 +30,6 @@ export type SerializedGraph<TNode, TEdgeType extends number = NullEdgeType> = {
 export type AllEdgeTypes = -1;
 export const ALL_EDGE_TYPES: AllEdgeTypes = -1;
 
-type DFSCommandVisit<TContext> = {
-  nodeId: NodeId;
-  context: TContext | null;
-};
-
-type DFSCommandExit<TContext> = {
-  nodeId: NodeId;
-  exit: GraphTraversalCallback<NodeId, TContext>;
-  context: TContext | null;
-};
-
-/**
- * Internal type used for queue iterative DFS implementation.
- */
-type DFSCommand<TContext> =
-  | DFSCommandVisit<TContext>
-  | DFSCommandExit<TContext>;
-
 /**
  * Options for DFS traversal.
  */
@@ -381,11 +363,7 @@ export default class Graph<TNode, TEdgeType extends number = NullEdgeType> {
     ) {
       return this.dfsFast(enter, startNodeId);
     } else {
-      return this.dfs({
-        visit,
-        startNodeId,
-        getChildren: (nodeId) => this.getNodeIdsConnectedFrom(nodeId, type),
-      });
+      return this._dfs(visit, startNodeId, null, type, false);
     }
   }
 
@@ -407,11 +385,7 @@ export default class Graph<TNode, TEdgeType extends number = NullEdgeType> {
       | Array<TEdgeType | NullEdgeType>
       | AllEdgeTypes = NULL_EDGE_TYPE,
   ): TContext | null | undefined {
-    return this.dfs({
-      visit,
-      startNodeId,
-      getChildren: (nodeId) => this.getNodeIdsConnectedTo(nodeId, type),
-    });
+    return this._dfs(visit, startNodeId, null, type, true);
   }
 
   // Returns a cleared visited set with capacity >= nodes.length. The caller
@@ -472,10 +446,20 @@ export default class Graph<TNode, TEdgeType extends number = NullEdgeType> {
       },
     };
 
-    let queue = [{nodeId: traversalStartNode, context: null}];
-    while (queue.length !== 0) {
-      // @ts-expect-error TS2339
-      let {nodeId, context} = queue.pop();
+    // Parallel stacks of node ids and their contexts.
+    let nodeStack: Array<NodeId> = [traversalStartNode];
+    let contextStack: Array<TContext | null | undefined> = [null];
+    let context: TContext | null | undefined = null;
+    let pushChild = (child: NodeId) => {
+      if (!visited.has(child)) {
+        nodeStack.push(child);
+        contextStack.push(context);
+      }
+      return false;
+    };
+    while (nodeStack.length !== 0) {
+      let nodeId = nodeStack.pop() as NodeId;
+      context = contextStack.pop();
       if (!this.hasNode(nodeId) || visited.has(nodeId)) continue;
       visited.add(nodeId);
 
@@ -494,12 +478,7 @@ export default class Graph<TNode, TEdgeType extends number = NullEdgeType> {
         return context;
       }
 
-      this.adjacencyList.forEachNodeIdConnectedFromReverse(nodeId, (child) => {
-        if (!visited.has(child)) {
-          queue.push({nodeId: child, context});
-        }
-        return false;
-      });
+      this.adjacencyList.forEachNodeIdConnectedFromReverse(nodeId, pushChild);
     }
 
     this._releaseVisited(visited, reuseVisited);
@@ -573,6 +552,26 @@ export default class Graph<TNode, TEdgeType extends number = NullEdgeType> {
     startNodeId,
     getChildren,
   }: DFSParams<TContext>): TContext | null | undefined {
+    return this._dfs(visit, startNodeId, getChildren, NULL_EDGE_TYPE, false);
+  }
+
+  /**
+   * `dfs`, where children come from `getChildren` if given, and otherwise are
+   * the nodes connected by `type` edges (inbound edges when `inbound` is
+   * true), in the same order as `getNodeIdsConnectedFrom/To` but without
+   * allocating per node.
+   */
+  _dfs<TContext>(
+    visit: GraphVisitor<NodeId, TContext>,
+    startNodeId: NodeId | null | undefined,
+    getChildren: ((nodeId: NodeId) => Array<NodeId>) | null,
+    type:
+      | TEdgeType
+      | NullEdgeType
+      | Array<TEdgeType | NullEdgeType>
+      | AllEdgeTypes,
+    inbound: boolean,
+  ): TContext | null | undefined {
     let traversalStartNode = nullthrows(
       startNodeId ?? this.rootNodeId,
       'A start node is required to traverse',
@@ -593,19 +592,24 @@ export default class Graph<TNode, TEdgeType extends number = NullEdgeType> {
       },
     };
 
-    const queue: DFSCommand<TContext>[] = [
-      {nodeId: traversalStartNode, context: null},
-    ];
     const enter = typeof visit === 'function' ? visit : visit.enter;
-    while (queue.length !== 0) {
-      const command = queue.pop();
+    const exit = typeof visit === 'function' ? null : visit.exit;
+    // Parallel stacks. An exit command for a node is stored as `-(nodeId + 1)`.
+    let nodeStack: Array<number> = [traversalStartNode];
+    let contextStack: Array<TContext | null | undefined> = [null];
+    let context: TContext | null | undefined = null;
+    let pushChild = (child: NodeId) => {
+      if (!visited.has(child)) {
+        nodeStack.push(child);
+        contextStack.push(context);
+      }
+    };
+    while (nodeStack.length !== 0) {
+      let command = nodeStack.pop() as number;
+      context = contextStack.pop();
 
-      // @ts-expect-error TS18048
-      if (command.exit != null) {
-        // @ts-expect-error TS2339
-        let {nodeId, context, exit} = command;
-        // @ts-expect-error TS18048
-        let newContext = exit(nodeId, command.context, actions);
+      if (command < 0) {
+        let newContext = nullthrows(exit)(-command - 1, context, actions);
         if (typeof newContext !== 'undefined') {
           context = newContext;
         }
@@ -619,8 +623,7 @@ export default class Graph<TNode, TEdgeType extends number = NullEdgeType> {
           return context;
         }
       } else {
-        // @ts-expect-error TS2339
-        let {nodeId, context} = command;
+        let nodeId = command;
         if (!this.hasNode(nodeId) || visited.has(nodeId)) continue;
         visited.add(nodeId);
 
@@ -641,23 +644,23 @@ export default class Graph<TNode, TEdgeType extends number = NullEdgeType> {
           return context;
         }
 
-        if (typeof visit !== 'function' && visit.exit) {
-          queue.push({
-            nodeId,
-            exit: visit.exit,
-            context,
-          });
+        if (exit) {
+          nodeStack.push(-nodeId - 1);
+          contextStack.push(context);
         }
 
-        // TODO turn into generator function
-        const children = getChildren(nodeId);
-        for (let i = children.length - 1; i > -1; i -= 1) {
-          const child = children[i];
-          if (visited.has(child)) {
-            continue;
+        if (getChildren != null) {
+          const children = getChildren(nodeId);
+          for (let i = children.length - 1; i > -1; i -= 1) {
+            pushChild(children[i]);
           }
-
-          queue.push({nodeId: child, context});
+        } else {
+          this.adjacencyList.forEachConnectedNodeIdInReverse(
+            nodeId,
+            inbound,
+            pushChild,
+            type,
+          );
         }
       }
     }

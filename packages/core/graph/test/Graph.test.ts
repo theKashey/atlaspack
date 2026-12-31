@@ -596,6 +596,58 @@ describe('Graph', () => {
     });
   });
 
+  describe('typed traversals', () => {
+    it('visit in the same order as dfs over getNodeIdsConnectedFrom/To', () => {
+      const graph = new Graph<number, number>();
+      const nodes = Array.from({length: 40}, (_, i) => graph.addNode(i));
+      let seed = 11;
+      const rand = (n: number) => {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        return seed % n;
+      };
+      for (let i = 0; i < 160; i++) {
+        graph.addEdge(nodes[rand(40)], nodes[rand(40)], 1 + rand(3));
+      }
+
+      const types: Array<any> = [1, 2, [1, 3], [3, 2, 1]];
+      for (const start of nodes) {
+        for (const type of types) {
+          for (const ancestors of [false, true]) {
+            const record = (log: Array<string>) => ({
+              enter: (id: NodeId, ctx: any, actions: TraversalActions) => {
+                log.push(`enter ${id} ${ctx}`);
+                if (id % 7 === 3) actions.skipChildren();
+                return id;
+              },
+              exit: (id: NodeId, ctx: any) => {
+                log.push(`exit ${id} ${ctx}`);
+              },
+            });
+
+            const expected: Array<string> = [];
+            graph.dfs({
+              visit: record(expected),
+              startNodeId: start,
+              getChildren: (id) =>
+                ancestors
+                  ? graph.getNodeIdsConnectedTo(id, type)
+                  : graph.getNodeIdsConnectedFrom(id, type),
+            });
+
+            const actual: Array<string> = [];
+            if (ancestors) {
+              graph.traverseAncestors(start, record(actual), type);
+            } else {
+              graph.traverse(record(actual), start, type);
+            }
+
+            assert.deepEqual(actual, expected);
+          }
+        }
+      }
+    });
+  });
+
   describe('forEachNodeConnectedTo', () => {
     it('calls the callback for each node connected to the given node', () => {
       const graph = new Graph();

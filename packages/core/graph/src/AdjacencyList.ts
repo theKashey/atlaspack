@@ -450,16 +450,18 @@ export default class AdjacencyList<TEdgeType extends number = NullEdgeType> {
       | NullEdgeType
       | Array<TEdgeType | NullEdgeType> = NULL_EDGE_TYPE,
   ): boolean {
-    let hasEdge = (type: TEdgeType | NullEdgeType) => {
-      let hash = this.#edges.hash(from, to, type);
-      return this.#edges.addressOf(hash, from, to, type) !== null;
-    };
-
+    let edges = this.#edges;
     if (Array.isArray(type)) {
-      return type.some(hasEdge);
+      for (let i = 0; i < type.length; i++) {
+        let t = type[i];
+        if (edges.addressOf(edges.hash(from, to, t), from, to, t) !== null) {
+          return true;
+        }
+      }
+      return false;
     }
 
-    return hasEdge(type);
+    return edges.addressOf(edges.hash(from, to, type), from, to, type) !== null;
   }
 
   /**
@@ -593,29 +595,104 @@ export default class AdjacencyList<TEdgeType extends number = NullEdgeType> {
       | NullEdgeType
       | Array<TEdgeType | NullEdgeType> = NULL_EDGE_TYPE,
   ): NodeId[] {
-    let matches = (node: number) =>
-      type === ALL_EDGE_TYPES ||
-      (Array.isArray(type)
-        ? type.includes(this.#nodes.typeOf(node))
-        : type === this.#nodes.typeOf(node));
+    let nodeMap = this.#nodes;
+    let edgeMap = this.#edges;
+    let isArray = Array.isArray(type);
     let nodes: Array<NodeId> = [];
-    let seen = new Set<NodeId>();
-    let node = this.#nodes.head(from);
+    // Edges of one type are unique per (from, to), so duplicates are only
+    // possible once a second edge type matches.
+    let seen: Set<NodeId> | null = null;
+    let matchedTypes = 0;
+    let node = nodeMap.head(from);
     while (node !== null) {
-      if (matches(node)) {
-        let edge = this.#nodes.firstOut(node);
+      let nodeType = nodeMap.typeOf(node);
+      if (
+        type === ALL_EDGE_TYPES ||
+        (isArray
+          ? (type as Array<TEdgeType | NullEdgeType>).includes(nodeType)
+          : type === nodeType)
+      ) {
+        let edge = nodeMap.firstOut(node);
+        if (edge !== null && ++matchedTypes === 2) {
+          seen = new Set(nodes);
+        }
         while (edge !== null) {
-          let to = this.#edges.to(edge);
-          if (!seen.has(to)) {
+          let to = edgeMap.to(edge);
+          if (seen === null) {
+            nodes.push(to);
+          } else if (!seen.has(to)) {
             nodes.push(to);
             seen.add(to);
           }
-          edge = this.#edges.nextOut(edge);
+          edge = edgeMap.nextOut(edge);
         }
       }
-      node = this.#nodes.next(node);
+      node = nodeMap.next(node);
     }
     return nodes;
+  }
+
+  /**
+   * Calls `fn` with each node id of `getNodeIdsConnectedFrom(from, type)` (or
+   * `getNodeIdsConnectedTo` when `inbound` is true), in reverse order and
+   * without allocating. Unlike those methods, a node connected by more than
+   * one of the given edge types is passed once per type.
+   */
+  forEachConnectedNodeIdInReverse(
+    nodeId: NodeId,
+    inbound: boolean,
+    fn: (nodeId: NodeId) => void,
+    type:
+      | AllEdgeTypes
+      | TEdgeType
+      | NullEdgeType
+      | Array<TEdgeType | NullEdgeType>,
+  ) {
+    let nodeMap = this.#nodes;
+    let edgeMap = this.#edges;
+    let isArray = Array.isArray(type);
+    let matched: Array<NodeAddress> | null = null;
+    let single: NodeAddress | null = null;
+    let node = nodeMap.head(nodeId);
+    while (node !== null) {
+      let nodeType = nodeMap.typeOf(node);
+      if (
+        type === ALL_EDGE_TYPES ||
+        (isArray
+          ? (type as Array<TEdgeType | NullEdgeType>).includes(nodeType)
+          : type === nodeType)
+      ) {
+        if (single === null) {
+          single = node;
+        } else {
+          matched ??= [single];
+          matched.push(node);
+        }
+      }
+      node = nodeMap.next(node);
+    }
+
+    if (single === null) {
+      return;
+    }
+
+    let count = matched === null ? 1 : matched.length;
+    for (let i = count - 1; i >= 0; i--) {
+      let typeNode = matched === null ? single : matched[i];
+      if (inbound) {
+        let edge = nodeMap.lastIn(typeNode);
+        while (edge !== null) {
+          fn(edgeMap.from(edge));
+          edge = edgeMap.prevIn(edge);
+        }
+      } else {
+        let edge = nodeMap.lastOut(typeNode);
+        while (edge !== null) {
+          fn(edgeMap.to(edge));
+          edge = edgeMap.prevOut(edge);
+        }
+      }
+    }
   }
 
   forEachNodeIdConnectedFromReverse(
@@ -623,22 +700,21 @@ export default class AdjacencyList<TEdgeType extends number = NullEdgeType> {
     fn: (nodeId: NodeId) => boolean,
     type: AllEdgeTypes | TEdgeType | NullEdgeType = ALL_EDGE_TYPES,
   ) {
-    const matches = (node: number) =>
-      type === ALL_EDGE_TYPES || type === this.#nodes.typeOf(node);
-
-    let node = this.#nodes.head(from);
+    let nodeMap = this.#nodes;
+    let edgeMap = this.#edges;
+    let node = nodeMap.head(from);
     while (node !== null) {
-      if (matches(node)) {
-        let edge = this.#nodes.lastOut(node);
+      if (type === ALL_EDGE_TYPES || type === nodeMap.typeOf(node)) {
+        let edge = nodeMap.lastOut(node);
         while (edge !== null) {
-          let to = this.#edges.to(edge);
+          let to = edgeMap.to(edge);
           if (fn(to)) {
             return;
           }
-          edge = this.#edges.prevOut(edge);
+          edge = edgeMap.prevOut(edge);
         }
       }
-      node = this.#nodes.next(node);
+      node = nodeMap.next(node);
     }
   }
 
@@ -647,22 +723,21 @@ export default class AdjacencyList<TEdgeType extends number = NullEdgeType> {
     fn: (nodeId: NodeId) => boolean | undefined,
     type: AllEdgeTypes | TEdgeType | NullEdgeType = NULL_EDGE_TYPE,
   ) {
-    const matches = (node: number) =>
-      type === ALL_EDGE_TYPES || type === this.#nodes.typeOf(node);
-
-    let node = this.#nodes.head(to);
+    let nodeMap = this.#nodes;
+    let edgeMap = this.#edges;
+    let node = nodeMap.head(to);
     while (node !== null) {
-      if (matches(node)) {
-        let edge = this.#nodes.firstIn(node);
+      if (type === ALL_EDGE_TYPES || type === nodeMap.typeOf(node)) {
+        let edge = nodeMap.firstIn(node);
         while (edge !== null) {
-          let from = this.#edges.from(edge);
+          let from = edgeMap.from(edge);
           if (fn(from)) {
             return;
           }
-          edge = this.#edges.nextIn(edge);
+          edge = edgeMap.nextIn(edge);
         }
       }
-      node = this.#nodes.next(node);
+      node = nodeMap.next(node);
     }
   }
 
@@ -681,28 +756,38 @@ export default class AdjacencyList<TEdgeType extends number = NullEdgeType> {
       | NullEdgeType
       | Array<TEdgeType | NullEdgeType> = NULL_EDGE_TYPE,
   ): NodeId[] {
-    let matches = (node: number) =>
-      type === ALL_EDGE_TYPES ||
-      (Array.isArray(type)
-        ? type.includes(this.#nodes.typeOf(node))
-        : type === this.#nodes.typeOf(node));
-
+    let nodeMap = this.#nodes;
+    let edgeMap = this.#edges;
+    let isArray = Array.isArray(type);
     let nodes: Array<NodeId> = [];
-    let seen = new Set<NodeId>();
-    let node = this.#nodes.head(to);
+    // See getNodeIdsConnectedFrom.
+    let seen: Set<NodeId> | null = null;
+    let matchedTypes = 0;
+    let node = nodeMap.head(to);
     while (node !== null) {
-      if (matches(node)) {
-        let edge = this.#nodes.firstIn(node);
+      let nodeType = nodeMap.typeOf(node);
+      if (
+        type === ALL_EDGE_TYPES ||
+        (isArray
+          ? (type as Array<TEdgeType | NullEdgeType>).includes(nodeType)
+          : type === nodeType)
+      ) {
+        let edge = nodeMap.firstIn(node);
+        if (edge !== null && ++matchedTypes === 2) {
+          seen = new Set(nodes);
+        }
         while (edge !== null) {
-          let from = this.#edges.from(edge);
-          if (!seen.has(from)) {
+          let from = edgeMap.from(edge);
+          if (seen === null) {
+            nodes.push(from);
+          } else if (!seen.has(from)) {
             nodes.push(from);
             seen.add(from);
           }
-          edge = this.#edges.nextIn(edge);
+          edge = edgeMap.nextIn(edge);
         }
       }
-      node = this.#nodes.next(node);
+      node = nodeMap.next(node);
     }
     return nodes;
   }
@@ -810,6 +895,9 @@ export class SharedTypeMap<TItemType, THash, TAddress extends number>
   }
 
   data: Uint32Array;
+  /** `HEADER_SIZE` and `ITEM_SIZE` of the concrete class, read on hot paths. */
+  headerSize: number;
+  itemSize: number;
 
   /** The total number of items that can fit in the map. */
   get capacity(): number {
@@ -833,8 +921,7 @@ export class SharedTypeMap<TItemType, THash, TAddress extends number>
 
   /** The address of the first item in the map. */
   get addressableLimit(): number {
-    // @ts-expect-error TS2339
-    return this.constructor.HEADER_SIZE + this.capacity;
+    return this.headerSize + this.capacity;
   }
 
   /** The size of the map in mb, as a localized string. */
@@ -851,6 +938,10 @@ export class SharedTypeMap<TItemType, THash, TAddress extends number>
    * - or with `capacityOrData` as its data, if it is a `Uint32Array`.
    */
   constructor(capacityOrData: number | Uint32Array) {
+    // @ts-expect-error TS2339
+    this.headerSize = this.constructor.HEADER_SIZE;
+    // @ts-expect-error TS2339
+    this.itemSize = this.constructor.ITEM_SIZE;
     if (typeof capacityOrData === 'number') {
       let {BYTES_PER_ELEMENT} = Uint32Array;
       let CAPACITY = SharedTypeMap.#CAPACITY;
@@ -872,8 +963,8 @@ export class SharedTypeMap<TItemType, THash, TAddress extends number>
    * and is expected to be of equal or smaller capacity to this map.
    */
   set(data: Uint32Array): void {
-    // @ts-expect-error TS2339
-    let {HEADER_SIZE, ITEM_SIZE} = this.constructor;
+    let HEADER_SIZE = this.headerSize;
+    let ITEM_SIZE = this.itemSize;
     let NEXT = SharedTypeMap.#NEXT;
     let COUNT = SharedTypeMap.#COUNT;
     let CAPACITY = SharedTypeMap.#CAPACITY;
@@ -921,22 +1012,21 @@ export class SharedTypeMap<TItemType, THash, TAddress extends number>
    * get the length of the map, in bytes.
    */
   getLength(capacity: number = this.capacity): number {
-    // @ts-expect-error TS2339
-    let {HEADER_SIZE, ITEM_SIZE} = this.constructor;
+    let HEADER_SIZE = this.headerSize;
+    let ITEM_SIZE = this.itemSize;
     return capacity + HEADER_SIZE + ITEM_SIZE * capacity;
   }
 
   /** Get the next available address in the map. */
   getNextAddress(): TAddress {
-    // @ts-expect-error TS2339
-    let {HEADER_SIZE, ITEM_SIZE} = this.constructor;
+    let HEADER_SIZE = this.headerSize;
+    let ITEM_SIZE = this.itemSize;
     return (HEADER_SIZE + this.capacity + this.count * ITEM_SIZE) as any;
   }
 
   /** Get the address of the first item with the given hash. */
   head(hash: THash): TAddress | null {
-    // @ts-expect-error TS2339
-    let {HEADER_SIZE} = this.constructor;
+    let HEADER_SIZE = this.headerSize;
     return (this.data[HEADER_SIZE + (hash as any)] as any) || null;
   }
 
@@ -959,8 +1049,7 @@ export class SharedTypeMap<TItemType, THash, TAddress extends number>
     let COUNT = SharedTypeMap.#COUNT;
     let NEXT = SharedTypeMap.#NEXT;
     let TYPE = SharedTypeMap.#TYPE;
-    // @ts-expect-error TS2339
-    let {HEADER_SIZE} = this.constructor;
+    let HEADER_SIZE = this.headerSize;
 
     this.data[item + TYPE] = type as any;
 
@@ -986,8 +1075,7 @@ export class SharedTypeMap<TItemType, THash, TAddress extends number>
     let COUNT = SharedTypeMap.#COUNT;
     let NEXT = SharedTypeMap.#NEXT;
     let TYPE = SharedTypeMap.#TYPE;
-    // @ts-expect-error TS2339
-    let {HEADER_SIZE} = this.constructor;
+    let HEADER_SIZE = this.headerSize;
 
     this.data[item + TYPE] = 0;
 
@@ -1019,8 +1107,7 @@ export class SharedTypeMap<TItemType, THash, TAddress extends number>
   forEach(cb: (item: TAddress) => void): void {
     let max = this.count;
     let len = this.length;
-    // @ts-expect-error TS2339
-    let {ITEM_SIZE} = this.constructor;
+    let ITEM_SIZE = this.itemSize;
     for (
       let i = this.addressableLimit, count = 0;
       i < len && count < max;
@@ -1041,8 +1128,7 @@ export class SharedTypeMap<TItemType, THash, TAddress extends number>
   *[Symbol.iterator](): Iterator<TAddress> {
     let max = this.count;
     let len = this.length;
-    // @ts-expect-error TS2339
-    let {ITEM_SIZE} = this.constructor;
+    let ITEM_SIZE = this.itemSize;
     for (
       let i = this.addressableLimit, count = 0;
       i < len && count < max;
@@ -1060,8 +1146,7 @@ export class SharedTypeMap<TItemType, THash, TAddress extends number>
     table: Uint32Array;
     data: Uint32Array;
   } {
-    // @ts-expect-error TS2339
-    const {HEADER_SIZE} = this.constructor;
+    const HEADER_SIZE = this.headerSize;
     let min = this.addressableLimit;
 
     return {
@@ -1403,8 +1488,7 @@ export class EdgeTypeMap<TEdgeType> extends SharedTypeMap<
 
   /** Get the next available address in the map. */
   getNextAddress(): EdgeAddress {
-    // @ts-expect-error TS2339
-    let {ITEM_SIZE} = this.constructor;
+    let ITEM_SIZE = this.itemSize;
     return this.addressableLimit + (this.count + this.deletes) * ITEM_SIZE;
   }
 
