@@ -1,3 +1,4 @@
+import './threadpool';
 import * as EnvironmentManager from './EnvironmentManager';
 
 export {

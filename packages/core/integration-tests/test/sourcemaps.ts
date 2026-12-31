@@ -1139,6 +1139,40 @@ describe('sourcemaps', function () {
     assert.equal(map.sourcesContent[0], sourceContent);
   });
 
+  it('should not inline the unminified bundle into a minified sourcemap', async function () {
+    let sourceFilename = path.join(
+      __dirname,
+      '/integration/sourcemap-inline-sources/index.js',
+    );
+    await bundle(sourceFilename, {
+      defaultTargetOptions: {
+        shouldOptimize: true,
+      },
+    });
+
+    let filename = path.join(
+      __dirname,
+      '/integration/sourcemap-inline-sources/dist/index.js',
+    );
+    let raw = await outputFS.readFile(filename, 'utf8');
+    let mapData = await loadSourceMapUrl(outputFS, filename, raw);
+    if (!mapData) {
+      throw new Error('Could not load map');
+    }
+
+    let map = mapData.map;
+    let sourceContent = await inputFS.readFile(sourceFilename, 'utf-8');
+    assert.equal(
+      map.sourcesContent[map.sources.indexOf('index.js')],
+      sourceContent,
+    );
+    let anonIndex = map.sources.indexOf('<anon>');
+    assert(
+      anonIndex === -1 || !map.sourcesContent[anonIndex],
+      'the minifier input should not be inlined as a source',
+    );
+  });
+
   it('Should be able to create inline sourcemaps', async function () {
     let sourceFilename = path.join(
       __dirname,
