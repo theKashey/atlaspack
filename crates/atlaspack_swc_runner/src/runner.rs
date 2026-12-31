@@ -1,7 +1,7 @@
 use std::string::FromUtf8Error;
 use swc_core::common::comments::SingleThreadedComments;
 use swc_core::common::input::StringInput;
-use swc_core::common::source_map::DefaultSourceMapGenConfig;
+use swc_core::common::source_map::SourceMapGenConfig;
 use swc_core::common::sync::Lrc;
 use swc_core::common::util::take::Take;
 use swc_core::common::{FileName, GLOBALS, Globals, Mark, SourceMap};
@@ -148,6 +148,20 @@ pub struct RunWithTransformationOptions<'a> {
   pub syntax: Option<swc_ecma_parser::Syntax>,
 }
 
+/// The output map points into `code`, which is already the output of an earlier step with its
+/// own map. Inlining `code` as `sourcesContent` would make the map as large as the input.
+struct InputSourceMapConfig;
+
+impl SourceMapGenConfig for InputSourceMapConfig {
+  fn file_name_to_source(&self, f: &FileName) -> String {
+    f.to_string()
+  }
+
+  fn inline_sources_content(&self, _f: &FileName) -> bool {
+    false
+  }
+}
+
 /// Parse code, run resolver over it, then run the `tranform` function with the parsed module
 /// codegen and return the results.
 pub fn run_with_transformation<R>(
@@ -219,8 +233,7 @@ pub fn run_with_transformation<R>(
       emitter.emit_module(&module)?;
 
       let output_code = String::from_utf8(output_buffer)?;
-      let source_map =
-        source_map.build_source_map(&line_pos_buffer, None, DefaultSourceMapGenConfig);
+      let source_map = source_map.build_source_map(&line_pos_buffer, None, InputSourceMapConfig);
       let mut output_map_buffer = vec![];
 
       source_map.to_writer(&mut output_map_buffer)?;
@@ -256,6 +269,25 @@ mod tests {
       output_code,
       r#"console.log("replacement");
 "#
+    );
+  }
+
+  #[test]
+  fn test_source_map_does_not_inline_the_input() {
+    struct Noop;
+    impl VisitMut for Noop {}
+
+    let code = "console.log('test!');\n";
+    let RunVisitResult { source_map, .. } = run_visit(code, |_: RunContext| Noop).unwrap();
+    let source_map = swc_core::base::sourcemap::SourceMap::from_slice(&source_map).unwrap();
+
+    assert_eq!(
+      (
+        source_map.get_source(0).map(|s| s.as_str()),
+        source_map.get_source_contents(0).map(|s| s.as_str()),
+        source_map.get_token_count() > 0
+      ),
+      (Some("<anon>"), None, true)
     );
   }
 
