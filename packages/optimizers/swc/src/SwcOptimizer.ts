@@ -46,6 +46,9 @@ export default new Optimizer({
         },
         minify: true,
         sourceMaps: !!bundle.env.sourceMap,
+        // The minified map is only used to extend the packager's map, so the
+        // unminified bundle must not end up in the final map as a source.
+        inlineSourcesContent: false,
         configFile: false,
         swcrc: false,
       });
