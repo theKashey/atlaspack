@@ -5,18 +5,9 @@ const SHIFT: u32 = 5;
 const MASK: u8 = (1 << SHIFT) - 1;
 const CONTINUED: u8 = 1 << SHIFT;
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const INVALID: u8 = 0xff;
-const BASE64_DECODE: [u8; 256] = {
-  let mut table = [INVALID; 256];
-  let mut i = 0;
-  while i < 64 {
-    table[BASE64[i] as usize] = i as u8;
-    i += 1;
-  }
-  table
-};
 
-/// Same output as `vlq::encode`, appended to a byte buffer.
+/// Same output as `vlq::encode`, appended to a byte buffer. `vlq::encode` makes one
+/// `io::Write::write_all` call per base64 digit, which dominates `write_vlq` on large maps.
 #[inline]
 pub fn encode_vlq(value: i64, output: &mut Vec<u8>) {
   let signed = value < 0;
@@ -40,41 +31,12 @@ pub fn encode_vlq(value: i64, output: &mut Vec<u8>) {
   }
 }
 
-/// Same result and errors as `vlq::decode`, reading from `input` at `*pos`.
 #[inline]
-pub fn decode_vlq(input: &[u8], pos: &mut usize) -> Result<i64, vlq::Error> {
-  let mut accum: u64 = 0;
-  let mut shift: u32 = 0;
-
-  loop {
-    let byte = *input.get(*pos).ok_or(vlq::Error::UnexpectedEof)?;
-    *pos += 1;
-    let digit = BASE64_DECODE[byte as usize];
-    if digit == INVALID {
-      return Err(vlq::Error::InvalidBase64(byte));
-    }
-
-    let digit_value = ((digit & MASK) as u64)
-      .checked_shl(shift)
-      .ok_or(vlq::Error::Overflow)?;
-    accum = accum.checked_add(digit_value).ok_or(vlq::Error::Overflow)?;
-    shift += SHIFT;
-
-    if digit & CONTINUED == 0 {
-      break;
-    }
-  }
-
-  let abs_value = accum / 2;
-  if abs_value > (i64::MAX as u64) {
-    return Err(vlq::Error::Overflow);
-  }
-
-  if (accum & 1) != 0 {
-    Ok(-(abs_value as i64))
-  } else {
-    Ok(abs_value as i64)
-  }
+fn decode_vlq(input: &[u8], pos: &mut usize) -> Result<i64, vlq::Error> {
+  let mut bytes = input[*pos..].iter().copied();
+  let result = vlq::decode(&mut bytes);
+  *pos = input.len() - bytes.len();
+  result
 }
 
 #[inline]
@@ -132,50 +94,6 @@ mod tests {
       let mut actual = Vec::new();
       encode_vlq(v, &mut actual);
       assert_eq!(actual, expected, "value {v}");
-    }
-  }
-
-  fn crate_decode(input: &[u8]) -> (String, usize) {
-    let mut iter = input.iter().cloned();
-    let result = vlq::decode(&mut iter);
-    (format!("{result:?}"), input.len() - iter.count())
-  }
-
-  fn local_decode(input: &[u8]) -> (String, usize) {
-    let mut pos = 0;
-    let result = decode_vlq(input, &mut pos);
-    (format!("{result:?}"), pos)
-  }
-
-  #[test]
-  fn decode_matches_vlq_crate() {
-    let mut inputs: Vec<Vec<u8>> = vec![
-      b"".to_vec(),
-      b"g".to_vec(),
-      b"gg".to_vec(),
-      b"A,".to_vec(),
-      b"!".to_vec(),
-      b"g!".to_vec(),
-      b"g;".to_vec(),
-      vec![b'g'; 14],
-      vec![b'/'; 14],
-      [vec![b'/'; 12], vec![b'D']].concat(),
-      [vec![b'/'; 13], vec![b'B']].concat(),
-      [vec![b'g'; 13], vec![b'B']].concat(),
-      [vec![b'g'; 12], vec![b'P']].concat(),
-      [vec![b'g'; 12], vec![b'Q']].concat(),
-      [vec![b'g'; 12], vec![b'f']].concat(),
-      [vec![b'/'; 12], vec![b'f']].concat(),
-      vec![0xff],
-    ];
-    for v in values() {
-      let mut encoded = Vec::new();
-      vlq::encode(v, &mut encoded).unwrap();
-      encoded.extend_from_slice(b",A");
-      inputs.push(encoded);
-    }
-    for input in inputs {
-      assert_eq!(local_decode(&input), crate_decode(&input), "{input:?}");
     }
   }
 }

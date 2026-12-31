@@ -353,6 +353,8 @@ impl SourceMap {
   /// `add_source` that reuses `source`'s allocation when it is already relative.
   fn add_source_owned(&mut self, source: String) -> u32 {
     match relative_path(self.project_root.as_str(), &source) {
+      // A borrowed result can be a suffix of `source` (after `file://`); only equal length
+      // means it is `source` itself.
       Cow::Borrowed(relative) if relative.len() == source.len() => {
         let index = self.find_source(&source);
         index.unwrap_or_else(|| self.push_source(source))
@@ -612,7 +614,7 @@ impl SourceMap {
     sourcemap: &mut SourceMap,
     line_offset: i64,
   ) -> Result<(), SourceMapError> {
-    // The donor's strings are moved rather than copied; it is left empty.
+    // Takes the donor's strings rather than copying them, leaving the donor empty.
     self.inner.sources.reserve(sourcemap.inner.sources.len());
     let sources = std::mem::take(&mut sourcemap.inner.sources);
     if let Some(indexes) = sourcemap.indexes.as_deref_mut() {
