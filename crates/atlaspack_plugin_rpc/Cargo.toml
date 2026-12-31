@@ -30,7 +30,7 @@ napi = { workspace = true, features = ["serde"], optional = true }
 once_cell = { workspace = true, optional = true }
 parking_lot = { workspace = true, optional = true }
 regex = { workspace = true }
-serde = { workspace = true, optional = true }
+serde = { workspace = true, optional = true, features = ["rc"] }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true, features = ["full"] }

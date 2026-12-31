@@ -1,4 +1,5 @@
 import SourceMap from '@atlaspack/source-map';
+import type {VLQMap} from '@atlaspack/source-map';
 import * as napi from '@atlaspack/rust';
 import {Readable} from 'stream';
 import type {
@@ -46,7 +47,7 @@ export class MutableAsset implements IMutableAsset {
   #ast: AST | null | undefined;
   #contents: Buffer;
   #inner: InnerAsset;
-  #map: string | null | undefined;
+  #map: string | VLQMap | null | undefined;
   #projectRoot: string;
   #sourceMap: SourceMap | null | undefined;
 
@@ -64,7 +65,7 @@ export class MutableAsset implements IMutableAsset {
     contents: Buffer,
     env: Environment,
     fs: FileSystem,
-    map: string | null | undefined,
+    map: string | VLQMap | null | undefined,
     projectRoot: string,
   ) {
     this.bundleBehavior = bundleBehaviorMap.fromNullable(asset.bundleBehavior);
@@ -144,9 +145,11 @@ export class MutableAsset implements IMutableAsset {
 
   getMap(): Promise<SourceMap | null | undefined> {
     // Only create the source map if it is requested
-    if (!this.#sourceMap && this.#map && typeof this.#map === 'string') {
+    if (!this.#sourceMap && this.#map) {
       let sourceMap = new SourceMap(this.#projectRoot);
-      sourceMap.addVLQMap(JSON.parse(this.#map));
+      sourceMap.addVLQMap(
+        typeof this.#map === 'string' ? JSON.parse(this.#map) : this.#map,
+      );
       this.#sourceMap = sourceMap;
     }
 
