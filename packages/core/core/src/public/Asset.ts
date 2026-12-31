@@ -67,6 +67,13 @@ export function assetFromValue(
   value: AssetValue,
   options: AtlaspackOptions,
 ): Asset {
+  let existing = (
+    value.committed ? committedAssetValueToAsset : uncommittedAssetValueToAsset
+  ).get(value);
+  if (existing != null) {
+    return existing;
+  }
+
   return new Asset(
     value.committed
       ? new CommittedAsset(value, options)
