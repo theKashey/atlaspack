@@ -161,7 +161,191 @@ describe('BundleGraph', () => {
       });
     });
   });
+
+  describe('getReferencedAssets', () => {
+    it('matches a traversal from every sibling bundle on random graphs', () => {
+      let random = mulberry32(0xbead);
+      let referencedCount = 0;
+      for (let round = 0; round < 200; round++) {
+        let bundleGraph = randomBundleGraph(random, 10 + (round % 40));
+        let bundles = bundleGraph._graph.nodes.flatMap((node: any) =>
+          node?.type === 'bundle' ? [node.value] : [],
+        );
+        for (let bundle of bundles) {
+          let expected = stockReferencedAssets(bundleGraph, bundle);
+          let actual = bundleGraph.getReferencedAssets(bundle);
+          assert.deepEqual(
+            [...actual].map((a) => a.id).sort(),
+            [...expected].map((a) => a.id).sort(),
+            `round ${round}, bundle ${bundle.id}`,
+          );
+          referencedCount += actual.size;
+        }
+      }
+      assert(referencedCount > 0);
+    });
+  });
 });
+
+// Reference definition of getReferencedAssets: check every candidate asset
+// against every bundle reachable from each sibling bundle.
+function stockReferencedAssets(bundleGraph: BundleGraph, bundle: any) {
+  let referencedAssets = new Set<any>();
+  let assetDependenciesMap = new Map<any, Array<any>>();
+  bundleGraph.traverseAssets(bundle, (asset) => {
+    if (bundleGraph.isAssetReferencedFastCheck(bundle, asset) === true) {
+      referencedAssets.add(asset);
+      return;
+    }
+    let dependencies = bundleGraph._graph
+      .getNodeIdsConnectedTo(bundleGraph._graph.getNodeIdByContentKey(asset.id))
+      .map((id) => bundleGraph._graph.getNode(id))
+      .filter((node: any) => node.type === 'dependency')
+      .map((node: any) => node.value);
+    if (dependencies.length > 0) {
+      assetDependenciesMap.set(asset, dependencies);
+    }
+  });
+
+  let siblingBundles = new Set(
+    bundleGraph
+      .getBundleGroupsContainingBundle(bundle)
+      .flatMap((bundleGroup) =>
+        bundleGraph.getBundlesInBundleGroup(bundleGroup, {includeInline: true}),
+      ),
+  );
+  let visitedBundles = new Set();
+  for (let referencer of siblingBundles) {
+    bundleGraph.traverseBundles((descendant, _, actions) => {
+      if (descendant.id === bundle.id) {
+        return;
+      }
+      if (visitedBundles.has(descendant)) {
+        actions.skipChildren();
+        return;
+      }
+      visitedBundles.add(descendant);
+      if (
+        descendant.type !== bundle.type ||
+        (descendant.env as any).context !== (bundle.env as any).context
+      ) {
+        return;
+      }
+      for (let [asset, dependencies] of assetDependenciesMap) {
+        if (
+          !bundleGraph.bundleHasAsset(descendant, asset) &&
+          dependencies.some((dependency) =>
+            bundleGraph.bundleHasDependency(descendant, dependency),
+          )
+        ) {
+          referencedAssets.add(asset);
+        }
+      }
+    }, referencer);
+  }
+  return referencedAssets;
+}
+
+// Bundles of two types and two contexts in bundle groups, with references
+// between bundles (including cycles), lazy dependencies and assets that are
+// contained in several bundles.
+function randomBundleGraph(random: () => number, size: number): BundleGraph {
+  let graph: ContentGraph<any, number> = new ContentGraph();
+  let pick = <T>(list: Array<T>): T => list[Math.floor(random() * list.length)];
+  let target = {name: 't', distDir: '/dist'};
+  let envs = [{context: 'browser'}, {context: 'web-worker'}];
+
+  let assets: Array<number> = [];
+  let dependencies: Array<number> = [];
+  for (let i = 0; i < size; i++) {
+    let id = `a${i}`;
+    assets.push(
+      graph.addNodeByContentKey(id, {id, type: 'asset', value: {id}}),
+    );
+    let depId = `d${i}`;
+    let r = random();
+    dependencies.push(
+      graph.addNodeByContentKey(depId, {
+        id: depId,
+        type: 'dependency',
+        value: {
+          id: depId,
+          priority: r < 0.1 ? 2 : 0,
+          specifierType: r < 0.05 ? 2 : 0,
+        },
+      }),
+    );
+  }
+  for (let i = 0; i < size * 2; i++) {
+    graph.addEdge(pick(assets), pick(dependencies));
+    let dep = pick(dependencies);
+    let asset = pick(assets);
+    graph.addEdge(dep, asset);
+    if (random() < 0.2) {
+      graph.addEdge(dep, asset, bundleGraphEdgeTypes.references);
+    }
+  }
+
+  let bundles: Array<number> = [];
+  let bundleCount = Math.max(2, Math.floor(size / 4));
+  for (let i = 0; i < bundleCount; i++) {
+    let id = `b${i}`;
+    bundles.push(
+      graph.addNodeByContentKey(id, {
+        id,
+        type: 'bundle',
+        value: {
+          id,
+          type: random() < 0.8 ? 'js' : 'css',
+          env: random() < 0.85 ? envs[0] : envs[1],
+          target,
+          entryAssetIds: [],
+          bundleBehavior: random() < 0.1 ? 0 : null,
+        },
+      }),
+    );
+  }
+
+  let groups: Array<number> = [];
+  for (let i = 0; i < Math.max(1, bundleCount / 3); i++) {
+    let entryAssetId = `a${i}`;
+    let id = 'bundle_group:' + target.name + entryAssetId;
+    groups.push(
+      graph.addNodeByContentKey(id, {
+        id,
+        type: 'bundle_group',
+        value: {target, entryAssetId},
+      }),
+    );
+  }
+
+  for (let bundle of bundles) {
+    graph.addEdge(pick(groups), bundle, bundleGraphEdgeTypes.bundle);
+    if (random() < 0.4) {
+      graph.addEdge(bundle, pick(groups), bundleGraphEdgeTypes.bundle);
+    }
+    if (random() < 0.4) {
+      graph.addEdge(bundle, pick(bundles), bundleGraphEdgeTypes.references);
+    }
+    let roots = 1 + Math.floor(random() * 3);
+    for (let j = 0; j < roots; j++) {
+      graph.addEdge(bundle, pick(assets));
+    }
+    for (let node of [...assets, ...dependencies]) {
+      if (random() < 0.3) {
+        graph.addEdge(bundle, node, bundleGraphEdgeTypes.contains);
+      }
+    }
+  }
+
+  return new BundleGraph({
+    graph,
+    publicIdByAssetId: new Map(),
+    assetPublicIds: new Set(),
+    bundleContentHashes: new Map(),
+    conditions: new Map(),
+  });
+}
 
 // The content hash as defined by traverseAssets: one streamed part per asset.
 function stockContentHash(bundleGraph: BundleGraph, bundle: any): string {

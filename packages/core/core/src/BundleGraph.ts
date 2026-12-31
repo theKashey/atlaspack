@@ -1636,117 +1636,117 @@ export default class BundleGraph {
     return null;
   }
 
+  /**
+   * Returns the assets in `bundle` that are referenced from outside it: the
+   * fast-check cases, plus assets whose incoming dependency is contained in a
+   * bundle reachable from `bundle`'s siblings (same type and context) that
+   * does not itself contain the asset.
+   */
   getReferencedAssets(bundle: Bundle): Set<Asset> {
+    let graph = this._graph;
     let referencedAssets = new Set<Asset>();
 
-    // Build a map of all assets in this bundle with their dependencies
-    // This allows us to check all assets in a single traversal
-    let assetDependenciesMap = new Map<Asset, Array<Dependency>>();
+    // Assets that fail the fast checks, with the node ids of their incoming
+    // dependencies.
+    let candidates: Array<{
+      asset: Asset;
+      assetNodeId: NodeId;
+      dependencyNodeIds: Array<NodeId>;
+    }> = [];
 
     this.traverseAssets(bundle, (asset) => {
-      // Always do fast checks (no caching)
-      let fastCheckResult = this.isAssetReferencedFastCheck(bundle, asset);
-
-      if (fastCheckResult === true) {
+      if (this.isAssetReferencedFastCheck(bundle, asset) === true) {
         referencedAssets.add(asset);
         return;
       }
 
-      // Fast checks failed (fastCheckResult === null), need expensive computation
-      // Check if it's actually referenced via traversal
+      let assetNodeId = graph.getNodeIdByContentKey(asset.id);
+      let dependencyNodeIds = graph
+        .getNodeIdsConnectedTo(assetNodeId)
+        .filter((id) => graph.getNode(id)?.type === 'dependency');
 
-      // Store dependencies for later batch checking
-      let dependencies = this._graph
-        .getNodeIdsConnectedTo(
-          nullthrows(this._graph.getNodeIdByContentKey(asset.id)),
-        )
-        .map((id) => nullthrows(this._graph.getNode(id)))
-        .filter((node) => node.type === 'dependency')
-        .map((node) => {
-          invariant(node.type === 'dependency');
-          return node.value;
-        });
-
-      if (dependencies.length > 0) {
-        assetDependenciesMap.set(asset, dependencies);
+      if (dependencyNodeIds.length > 0) {
+        candidates.push({asset, assetNodeId, dependencyNodeIds});
       }
     });
 
-    // If no assets need the expensive check, return early
-    if (assetDependenciesMap.size === 0) {
+    if (candidates.length === 0) {
       return referencedAssets;
     }
 
-    // Get the assets we need to check once
-    let assetsToCheck = Array.from(assetDependenciesMap.keys());
+    // A referencing bundle must be reachable (via bundle/references edges) from
+    // a bundle in one of this bundle's groups. Rather than walking everything
+    // reachable from those siblings, walk up from the (few) bundles that
+    // contain each candidate's incoming dependencies.
+    let siblingNodeIds: Set<NodeId> = new Set();
+    for (let bundleGroup of this.getBundleGroupsContainingBundle(bundle)) {
+      for (let sibling of this.getBundlesInBundleGroup(bundleGroup, {
+        includeInline: true,
+      })) {
+        siblingNodeIds.add(graph.getNodeIdByContentKey(sibling.id));
+      }
+    }
+    let context = fromEnvironmentId(bundle.env).context;
+    let bundleEdgeTypes = [
+      bundleGraphEdgeTypes.bundle,
+      bundleGraphEdgeTypes.references,
+    ];
+    let isReferencingBundle: Map<NodeId, boolean> = new Map();
+    let checkReferencingBundle = (bundleNodeId: NodeId): boolean => {
+      let result = isReferencingBundle.get(bundleNodeId);
+      if (result != null) {
+        return result;
+      }
 
-    // Helper function to check if all assets from assetDependenciesMap are in referencedAssets
-    const allAssetsReferenced = (): boolean =>
-      assetsToCheck.length <= referencedAssets.size &&
-      assetsToCheck.every((asset) => referencedAssets.has(asset));
+      result = false;
+      let node = nullthrows(graph.getNode(bundleNodeId));
+      if (
+        node.type === 'bundle' &&
+        node.value.id !== bundle.id &&
+        node.value.type === bundle.type &&
+        fromEnvironmentId(node.value.env).context === context
+      ) {
+        graph.traverseAncestors(
+          bundleNodeId,
+          (nodeId, _, actions) => {
+            if (siblingNodeIds.has(nodeId)) {
+              result = true;
+              actions.stop();
+            }
+          },
+          bundleEdgeTypes,
+        );
+      }
 
-    // Do ONE traversal to check all remaining assets
-    // We can share visitedBundles across all assets because we check every asset
-    // against every visited bundle, which matches the original per-asset behavior
-    let siblingBundles = new Set(
-      this.getBundleGroupsContainingBundle(bundle).flatMap((bundleGroup) =>
-        this.getBundlesInBundleGroup(bundleGroup, {includeInline: true}),
-      ),
-    );
+      isReferencingBundle.set(bundleNodeId, result);
+      return result;
+    };
 
-    let visitedBundles: Set<Bundle> = new Set();
+    for (let {asset, assetNodeId, dependencyNodeIds} of candidates) {
+      let isReferenced = false;
+      for (let dependencyNodeId of dependencyNodeIds) {
+        graph.forEachNodeIdConnectedTo(
+          dependencyNodeId,
+          (bundleNodeId) => {
+            if (
+              checkReferencingBundle(bundleNodeId) &&
+              !graph.hasEdge(
+                bundleNodeId,
+                assetNodeId,
+                bundleGraphEdgeTypes.contains,
+              )
+            ) {
+              isReferenced = true;
+              return true;
+            }
+          },
+          bundleGraphEdgeTypes.contains,
+        );
 
-    // Single traversal from all referencers
-    for (let referencer of siblingBundles) {
-      this.traverseBundles((descendant, _, actions) => {
-        if (descendant.id === bundle.id) {
-          return;
+        if (isReferenced) {
+          referencedAssets.add(asset);
+          break;
         }
-
-        if (visitedBundles.has(descendant)) {
-          actions.skipChildren();
-          return;
-        }
-
-        visitedBundles.add(descendant);
-
-        if (
-          descendant.type !== bundle.type ||
-          fromEnvironmentId(descendant.env).context !==
-            fromEnvironmentId(bundle.env).context
-        ) {
-          // Don't skip children - they might be the right type!
-          return;
-        }
-
-        // Check ALL assets at once in this descendant bundle
-        for (let [asset, dependencies] of assetDependenciesMap) {
-          // Skip if already marked as referenced
-          if (referencedAssets.has(asset)) {
-            continue;
-          }
-
-          // Check if this descendant bundle references the asset
-          if (
-            !this.bundleHasAsset(descendant, asset) &&
-            dependencies.some((dependency) =>
-              this.bundleHasDependency(descendant, dependency),
-            )
-          ) {
-            referencedAssets.add(asset);
-          }
-        }
-
-        // If all assets from assetDependenciesMap are now marked as referenced, we can stop early
-        if (allAssetsReferenced()) {
-          actions.stop();
-          return;
-        }
-      }, referencer);
-
-      // If all assets from assetDependenciesMap are referenced, no need to check more sibling bundles
-      if (allAssetsReferenced()) {
-        break;
       }
     }
 
