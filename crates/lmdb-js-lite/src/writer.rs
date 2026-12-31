@@ -436,9 +436,11 @@ impl WriteBatch {
   /// their callbacks.
   ///
   /// A failed operation leaves the LMDB transaction unusable, so on failure
-  /// the batch is aborted and each write is retried in its own transaction.
-  /// Callers then observe exactly the result they would have without
-  /// batching.
+  /// the batch is aborted and each write is retried, in order, in its own
+  /// transaction. Callers then observe exactly the result they would have
+  /// without batching. Retrying is safe even if a commit reported an error after
+  /// its data was persisted, since replaying the same puts and deletes in
+  /// order produces the same final state.
   fn commit(&mut self, writer: &DatabaseWriter) {
     self.bytes = 0;
     if self.writes.is_empty() {
@@ -894,6 +896,20 @@ mod tests {
     rx
   }
 
+  fn send_delete(
+    writer: &DatabaseWriterHandle,
+    key: &str,
+  ) -> std::sync::mpsc::Receiver<Result<()>> {
+    let (tx, rx) = channel();
+    writer
+      .send(DatabaseWriterMessage::Delete {
+        key: key.into(),
+        resolve: Box::new(move |result| tx.send(result).unwrap()),
+      })
+      .unwrap();
+    rx
+  }
+
   fn test_options(map_size: Option<f64>) -> LMDBOptions {
     let db_path = temp_dir()
       .join("lmdb-js-lite")
@@ -917,13 +933,7 @@ mod tests {
       .map(|i| send_put(&writer, &format!("key{i}"), &[i as u8; 64]))
       .collect();
     let overwritten = send_put(&writer, "key0", &[42; 8]);
-    let (delete_tx, delete_rx) = channel();
-    writer
-      .send(DatabaseWriterMessage::Delete {
-        key: "deleted".into(),
-        resolve: Box::new(move |result| delete_tx.send(result).unwrap()),
-      })
-      .unwrap();
+    let delete = send_delete(&writer, "deleted");
     let (many_tx, many_rx) = channel();
     writer
       .send(DatabaseWriterMessage::PutMany {
@@ -950,7 +960,7 @@ mod tests {
       put.recv().unwrap().unwrap();
     }
     overwritten.recv().unwrap().unwrap();
-    delete_rx.recv().unwrap().unwrap();
+    delete.recv().unwrap().unwrap();
     many_rx.recv().unwrap().unwrap();
     assert_eq!(
       read_after_write.recv().unwrap().unwrap(),
@@ -980,13 +990,19 @@ mod tests {
       start_make_database_writer(&test_options(Some((1024 * 1024) as f64))).unwrap();
     let too_large: Vec<u8> = (0..4 * 1024 * 1024).map(|_| rand::random()).collect();
 
+    put_sync(&writer, "deleted-after", vec![3]);
+
     let resume = pause_writer(&writer);
     let before = send_put(&writer, "before", &[1; 32]);
+    let overwritten = send_put(&writer, "overwritten", &[1; 32]);
     let failing = send_put(&writer, "too-large", &too_large);
     let after = send_put(&writer, "after", &[2; 32]);
+    let overwrite = send_put(&writer, "overwritten", &[2; 32]);
+    let delete = send_delete(&writer, "deleted-after");
     drop(resume);
 
     before.recv().unwrap().unwrap();
+    overwritten.recv().unwrap().unwrap();
     assert!(matches!(
       failing.recv().unwrap(),
       Err(DatabaseWriterError::Heed(heed::Error::Mdb(
@@ -994,6 +1010,8 @@ mod tests {
       )))
     ));
     after.recv().unwrap().unwrap();
+    overwrite.recv().unwrap().unwrap();
+    delete.recv().unwrap().unwrap();
 
     let txn = reader.read_txn().unwrap();
     assert_eq!(
@@ -1001,9 +1019,92 @@ mod tests {
         reader.get(&txn, "before").unwrap(),
         reader.get(&txn, "too-large").unwrap(),
         reader.get(&txn, "after").unwrap(),
+        reader.get(&txn, "overwritten").unwrap(),
+        reader.get(&txn, "deleted-after").unwrap(),
       ),
-      (Some(vec![1; 32]), None, Some(vec![2; 32]))
+      (
+        Some(vec![1; 32]),
+        None,
+        Some(vec![2; 32]),
+        Some(vec![2; 32]),
+        None
+      )
     );
+  }
+
+  #[test]
+  fn database_writer_thread_batched_writes_are_visible_to_readers_once_resolved() {
+    let (writer, reader) = start_make_database_writer(&test_options(None)).unwrap();
+
+    let resume = pause_writer(&writer);
+    let (tx, rx) = channel();
+    for i in 0..10u8 {
+      let reader = reader.clone();
+      let tx = tx.clone();
+      let key = format!("key{i}");
+      writer
+        .send(DatabaseWriterMessage::Put {
+          key: key.clone(),
+          compressed_value: compress(&[i]),
+          resolve: Box::new(move |result| {
+            result.unwrap();
+            let txn = reader.read_txn().unwrap();
+            tx.send(reader.get(&txn, &key).unwrap()).unwrap();
+          }),
+        })
+        .unwrap();
+    }
+    drop(tx);
+    drop(resume);
+
+    assert_eq!(
+      rx.iter().collect::<Vec<_>>(),
+      (0..10u8).map(|i| Some(vec![i])).collect::<Vec<_>>()
+    );
+  }
+
+  #[test]
+  fn database_writer_thread_commits_batch_before_explicit_transaction() {
+    let (writer, reader) = start_make_database_writer(&test_options(None)).unwrap();
+
+    let resume = pause_writer(&writer);
+    let batched = send_put(&writer, "batched", &[1]);
+    let (started_tx, started_rx) = channel();
+    writer
+      .send(DatabaseWriterMessage::StartTransaction {
+        resolve: Box::new({
+          let reader = reader.clone();
+          move |result| {
+            result.unwrap();
+            let txn = reader.read_txn().unwrap();
+            started_tx
+              .send(reader.get(&txn, "batched").unwrap())
+              .unwrap();
+          }
+        }),
+      })
+      .unwrap();
+    let in_transaction = send_put(&writer, "in-transaction", &[2]);
+    drop(resume);
+
+    batched.recv().unwrap().unwrap();
+    assert_eq!(started_rx.recv().unwrap(), Some(vec![1]));
+    in_transaction.recv().unwrap().unwrap();
+    {
+      let txn = reader.read_txn().unwrap();
+      assert_eq!(reader.get(&txn, "in-transaction").unwrap(), None);
+    }
+
+    let (tx, rx) = channel();
+    writer
+      .send(DatabaseWriterMessage::CommitTransaction {
+        resolve: Box::new(move |result| tx.send(result).unwrap()),
+      })
+      .unwrap();
+    rx.recv().unwrap().unwrap();
+
+    let txn = reader.read_txn().unwrap();
+    assert_eq!(reader.get(&txn, "in-transaction").unwrap(), Some(vec![2]));
   }
 
   #[test]

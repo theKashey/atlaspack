@@ -17,7 +17,7 @@ use lmdb_js_lite::writer::{
 
 const PRODUCERS: usize = 8;
 
-/// Text-like, moderately compressible payload (lz4 ratio around 3-4x).
+/// Text-like, compressible payload resembling transformed JavaScript.
 fn make_value(rng: &mut StdRng, size: usize) -> Vec<u8> {
   const WORDS: &[&str] = &[
     "function",

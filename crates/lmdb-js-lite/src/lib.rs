@@ -242,8 +242,7 @@ impl LMDBJsLite {
     let written = lz4_flex::block::decompress_into(block, &mut result)
       .map_err(|err| napi_error(anyhow!(DatabaseWriterError::from(err))))?;
     if written != size {
-      // Matches `lz4_flex::block::decompress_size_prepended`, which truncates
-      // to the decompressed length
+      // `DatabaseWriter::get` truncates to the decompressed length
       return Ok(
         env
           .create_buffer_with_data(result[..written].to_vec())?
