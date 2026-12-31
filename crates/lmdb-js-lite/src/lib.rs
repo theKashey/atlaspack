@@ -18,11 +18,12 @@
 //! - [`DatabaseWriter`] - The native LMDB handle
 //! - [`DatabaseWriterHandle`] - The message channel onto a writer thread
 //!
-//! Because we want to avoid blocking JavaScript threads waiting on write
-//! compression and acquiring the write lock, all writes are sent to a single
-//! writer thread
-//!
-//! This means currently compression runs single-threaded, which is not ideal.
+//! Because we want to avoid blocking JavaScript threads acquiring the write
+//! lock, all writes are sent to a single writer thread. Values are compressed
+//! on the calling thread before being sent, so compression runs in parallel
+//! across JavaScript threads. Writes that queue up on the writer thread while
+//! no explicit write transaction is open are committed together in a single
+//! transaction, and resolved only after that transaction commits.
 //!
 //! Reads will never lock, and it’s faster to de-compress on the main-thread
 //! than the writer thread, since we avoid both message passing overhead,
@@ -51,8 +52,11 @@ use tracing::Level;
 
 pub use crate::writer::LMDBOptions;
 pub mod writer;
+use crate::writer::{
+  CompressedEntry, DatabaseWriterError, DatabaseWriterMessage, compress, start_make_database_writer,
+};
 pub use crate::writer::{DatabaseWriter, DatabaseWriterHandle};
-use crate::writer::{DatabaseWriterError, DatabaseWriterMessage, start_make_database_writer};
+use rayon::prelude::*;
 
 #[cfg(not(test))]
 type Buffer = napi::bindgen_prelude::Buffer;
@@ -152,12 +156,6 @@ pub struct Entry {
   pub value: Buffer,
 }
 
-pub struct NativeEntry {
-  pub key: String,
-  // We copy out of the buffer because it's undefined behaviour to send it across
-  pub value: Vec<u8>,
-}
-
 pub fn get_database(options: LMDBOptions) -> anyhow::Result<Arc<DatabaseHandle>> {
   let mut state = STATE.lock();
   state
@@ -227,12 +225,13 @@ impl LMDBJsLite {
     let database = &database_handle.database;
 
     let txn = self.read_txn()?;
-    let buffer = database.get(txn.deref(), &key);
-    let Some(buffer) = buffer.map_err(|err| napi_error(anyhow!(err)))? else {
+    let compressed = database.get_compressed(txn.deref(), &key);
+    let Some(compressed) = compressed.map_err(|err| napi_error(anyhow!(err)))? else {
       return Ok(env.get_null()?.into_unknown());
     };
 
-    let size = buffer.len();
+    let (size, block) = lz4_flex::block::uncompressed_size(compressed)
+      .map_err(|err| napi_error(anyhow!(DatabaseWriterError::from(err))))?;
     // Empty files that exist in the db have no size
     if size == 0 {
       // We must avoid calling create_buffer with a size of 0 as it will panic
@@ -240,8 +239,17 @@ impl LMDBJsLite {
     }
 
     let mut result = env.create_buffer(size)?;
-    // This is faster than moving the vector in
-    result.copy_from_slice(&buffer);
+    let written = lz4_flex::block::decompress_into(block, &mut result)
+      .map_err(|err| napi_error(anyhow!(DatabaseWriterError::from(err))))?;
+    if written != size {
+      // Matches `lz4_flex::block::decompress_size_prepended`, which truncates
+      // to the decompressed length
+      return Ok(
+        env
+          .create_buffer_with_data(result[..written].to_vec())?
+          .into_unknown(),
+      );
+    }
     Ok(result.into_unknown())
   }
 
@@ -271,12 +279,15 @@ impl LMDBJsLite {
     let database_handle = &self.inner;
     let (deferred, promise) = env.create_deferred()?;
 
+    let values: Vec<&[u8]> = entries.iter().map(|entry| &entry.value[..]).collect();
+    let compressed_values: Vec<Vec<u8>> = values.par_iter().map(|value| compress(value)).collect();
     let message = DatabaseWriterMessage::PutMany {
       entries: entries
         .into_iter()
-        .map(|entry| NativeEntry {
+        .zip(compressed_values)
+        .map(|(entry, compressed_value)| CompressedEntry {
           key: entry.key,
-          value: entry.value.to_vec(),
+          compressed_value,
         })
         .collect(),
       resolve: Box::new(|value| {
@@ -299,7 +310,7 @@ impl LMDBJsLite {
 
     let message = DatabaseWriterMessage::Put {
       key,
-      value: data.to_vec(),
+      compressed_value: compress(&data),
       resolve: Box::new(|value| match value {
         Ok(value) => deferred.resolve(move |_| Ok(value)),
         Err(err) => deferred.reject(napi_error(anyhow!("Failed to write {err}"))),
@@ -319,7 +330,7 @@ impl LMDBJsLite {
 
     let message = DatabaseWriterMessage::Put {
       key,
-      value: data.to_vec(),
+      compressed_value: compress(&data),
       resolve: Box::new(|_| {}),
     };
     database_handle
@@ -490,7 +501,7 @@ mod tests {
     write
       .send(DatabaseWriterMessage::Put {
         key: String::from("key"),
-        value: vec![1, 2, 3, 4],
+        compressed_value: compress(&[1, 2, 3, 4]),
         resolve: Box::new(|_| {}),
       })
       .unwrap();
