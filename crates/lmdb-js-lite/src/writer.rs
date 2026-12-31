@@ -9,9 +9,6 @@ use heed::types::{Bytes, Str};
 use heed::{Env, RoTxn, RwTxn};
 use heed::{EnvFlags, MdbError};
 use napi_derive::napi;
-use rayon::prelude::*;
-
-use crate::NativeEntry;
 
 type Result<R> = std::result::Result<R, DatabaseWriterError>;
 
@@ -111,6 +108,12 @@ pub fn start_make_database_writer(
   ))
 }
 
+/// Upper bounds for how many queued writes are grouped into one implicit
+/// transaction. Batches are only formed from messages that are already queued,
+/// so a lone write is never delayed.
+const MAX_BATCH_MESSAGES: usize = 1024;
+const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+
 /// Main-loop for the database writer thread
 fn run_database_writer(rx: Receiver<DatabaseWriterMessage>, writer: Arc<DatabaseWriter>) {
   tracing::debug!(
@@ -118,12 +121,39 @@ fn run_database_writer(rx: Receiver<DatabaseWriterMessage>, writer: Arc<Database
     std::thread::current().id()
   );
   let mut current_transaction: Option<RwTxn> = None;
+  let mut batch = WriteBatch::default();
 
-  while let Ok(msg) = rx.recv() {
-    if handle_message(&writer, &mut current_transaction, msg) {
-      break;
+  'outer: while let Ok(mut msg) = rx.recv() {
+    loop {
+      if current_transaction.is_none() {
+        match PendingWrite::try_from_message(msg) {
+          Ok(write) => {
+            batch.push(write);
+            if batch.is_full() {
+              batch.commit(&writer);
+            }
+          }
+          Err(msg) => {
+            batch.commit(&writer);
+            if handle_message(&writer, &mut current_transaction, msg) {
+              break 'outer;
+            }
+          }
+        }
+      } else if handle_message(&writer, &mut current_transaction, msg) {
+        break 'outer;
+      }
+
+      match rx.try_recv() {
+        Ok(next) => msg = next,
+        Err(_) => break,
+      }
     }
+
+    batch.commit(&writer);
   }
+
+  batch.commit(&writer);
 
   if let Some(txn) = current_transaction {
     let _ = txn.commit();
@@ -145,30 +175,28 @@ fn handle_message<'a, 'b>(
     DatabaseWriterMessage::Get { key, resolve } => {
       let run = || {
         if let Some(txn) = &current_transaction {
-          let result = writer.get(txn, &key)?.map(|d| d.to_owned());
-          Ok(result)
+          writer.get(txn, &key)
         } else {
           let txn = writer.environment.read_txn()?;
-          let result = writer.get(&txn, &key)?.map(|d| d.to_owned());
+          let result = writer.get(&txn, &key)?;
           txn.commit()?;
           Ok(result)
         }
       };
-      let result = run();
-      resolve(result.map(|o| o.map(|d| d.to_owned())));
+      resolve(run());
     }
     DatabaseWriterMessage::Put {
-      value,
+      compressed_value,
       resolve,
       key,
     } => {
       let mut run = || {
         if let Some(txn) = current_transaction {
-          writer.put(txn, &key, &value)?;
+          writer.database.put(txn, &key, &compressed_value)?;
           Ok(())
         } else {
           let mut txn = writer.environment.write_txn()?;
-          writer.put(&mut txn, &key, &value)?;
+          writer.database.put(&mut txn, &key, &compressed_value)?;
           txn.commit()?;
           Ok(())
         }
@@ -209,11 +237,6 @@ fn handle_message<'a, 'b>(
     }
     DatabaseWriterMessage::PutMany { entries, resolve } => {
       let mut run = || {
-        let compressed_entries: Vec<Vec<u8>> = entries
-          .par_iter()
-          .map(|entry| lz4_flex::block::compress_prepend_size(&entry.value))
-          .collect();
-
         let mut txn = if let Some(txn) = current_transaction {
           RwTransaction::Borrowed(txn)
         } else {
@@ -221,10 +244,14 @@ fn handle_message<'a, 'b>(
           RwTransaction::Owned(txn)
         };
 
-        for (NativeEntry { key, .. }, compressed_value) in entries.iter().zip(compressed_entries) {
+        for CompressedEntry {
+          key,
+          compressed_value,
+        } in &entries
+        {
           writer
             .database
-            .put(txn.deref_mut(), key, &compressed_value)?;
+            .put(txn.deref_mut(), key, compressed_value)?;
         }
 
         if let RwTransaction::Owned(txn) = txn {
@@ -262,18 +289,33 @@ fn handle_message<'a, 'b>(
 
 type ResolveCallback<T> = Box<dyn FnOnce(Result<T>) + Send>;
 
+/// Compress a value into the on-disk entry format (lz4 block with the
+/// uncompressed size prepended).
+pub fn compress(value: &[u8]) -> Vec<u8> {
+  lz4_flex::block::compress_prepend_size(value)
+}
+
+pub struct CompressedEntry {
+  pub key: String,
+  /// Output of [`compress`]
+  pub compressed_value: Vec<u8>,
+}
+
 pub enum DatabaseWriterMessage {
   Get {
     key: String,
     resolve: ResolveCallback<Option<Vec<u8>>>,
   },
+  /// Values are compressed by the sender, see [`compress`], so that
+  /// compression runs on the calling threads in parallel rather than on the
+  /// single writer thread.
   Put {
     key: String,
-    value: Vec<u8>,
+    compressed_value: Vec<u8>,
     resolve: ResolveCallback<()>,
   },
   PutMany {
-    entries: Vec<NativeEntry>,
+    entries: Vec<CompressedEntry>,
     resolve: ResolveCallback<()>,
   },
   Delete {
@@ -287,6 +329,159 @@ pub enum DatabaseWriterMessage {
     resolve: ResolveCallback<()>,
   },
   Stop,
+}
+
+enum WriteOp {
+  Put {
+    key: String,
+    compressed_value: Vec<u8>,
+  },
+  PutMany {
+    entries: Vec<CompressedEntry>,
+  },
+  Delete {
+    key: String,
+  },
+}
+
+impl WriteOp {
+  fn apply(&self, writer: &DatabaseWriter, txn: &mut RwTxn) -> Result<()> {
+    match self {
+      WriteOp::Put {
+        key,
+        compressed_value,
+      } => writer.database.put(txn, key, compressed_value)?,
+      WriteOp::PutMany { entries } => {
+        for entry in entries {
+          writer
+            .database
+            .put(txn, &entry.key, &entry.compressed_value)?;
+        }
+      }
+      WriteOp::Delete { key } => {
+        writer.delete(txn, key)?;
+      }
+    }
+    Ok(())
+  }
+
+  fn size(&self) -> usize {
+    match self {
+      WriteOp::Put {
+        key,
+        compressed_value,
+      } => key.len() + compressed_value.len(),
+      WriteOp::PutMany { entries } => entries
+        .iter()
+        .map(|entry| entry.key.len() + entry.compressed_value.len())
+        .sum(),
+      WriteOp::Delete { key } => key.len(),
+    }
+  }
+}
+
+/// A write received outside of an explicit transaction, whose callback is held
+/// until the implicit batch transaction it was written in has committed.
+struct PendingWrite {
+  op: WriteOp,
+  resolve: ResolveCallback<()>,
+}
+
+impl PendingWrite {
+  fn try_from_message(
+    message: DatabaseWriterMessage,
+  ) -> std::result::Result<Self, DatabaseWriterMessage> {
+    match message {
+      DatabaseWriterMessage::Put {
+        key,
+        compressed_value,
+        resolve,
+      } => Ok(Self {
+        op: WriteOp::Put {
+          key,
+          compressed_value,
+        },
+        resolve,
+      }),
+      DatabaseWriterMessage::PutMany { entries, resolve } => Ok(Self {
+        op: WriteOp::PutMany { entries },
+        resolve,
+      }),
+      DatabaseWriterMessage::Delete { key, resolve } => Ok(Self {
+        op: WriteOp::Delete { key },
+        resolve,
+      }),
+      message => Err(message),
+    }
+  }
+}
+
+#[derive(Default)]
+struct WriteBatch {
+  writes: Vec<PendingWrite>,
+  bytes: usize,
+}
+
+impl WriteBatch {
+  fn push(&mut self, write: PendingWrite) {
+    self.bytes += write.op.size();
+    self.writes.push(write);
+  }
+
+  fn is_full(&self) -> bool {
+    self.writes.len() >= MAX_BATCH_MESSAGES || self.bytes >= MAX_BATCH_BYTES
+  }
+
+  /// Write and commit all pending writes in a single transaction, then resolve
+  /// their callbacks.
+  ///
+  /// A failed operation leaves the LMDB transaction unusable, so on failure
+  /// the batch is aborted and each write is retried in its own transaction.
+  /// Callers then observe exactly the result they would have without
+  /// batching.
+  fn commit(&mut self, writer: &DatabaseWriter) {
+    self.bytes = 0;
+    if self.writes.is_empty() {
+      return;
+    }
+
+    let run_batch = || -> Result<()> {
+      let mut txn = writer.environment.write_txn()?;
+      for write in &self.writes {
+        write.op.apply(writer, &mut txn)?;
+      }
+      txn.commit()?;
+      Ok(())
+    };
+
+    match run_batch() {
+      Ok(()) => {
+        for write in self.writes.drain(..) {
+          (write.resolve)(Ok(()));
+        }
+      }
+      Err(err) if self.writes.len() == 1 => {
+        let write = self.writes.pop().unwrap();
+        (write.resolve)(Err(err));
+      }
+      Err(err) => {
+        tracing::debug!(
+          "Batched write of {} entries failed, retrying individually: {err}",
+          self.writes.len()
+        );
+        for write in self.writes.drain(..) {
+          let run = || -> Result<()> {
+            let mut txn = writer.environment.write_txn()?;
+            write.op.apply(writer, &mut txn)?;
+            txn.commit()?;
+            Ok(())
+          };
+          let result = run();
+          (write.resolve)(result);
+        }
+      }
+    }
+  }
 }
 
 pub enum RwTransaction<'a, 'b> {
@@ -416,9 +611,15 @@ impl DatabaseWriter {
     }
   }
 
+  /// Read the stored, still compressed, bytes of an entry (see [`compress`]),
+  /// so callers can decompress straight into a buffer they own.
+  pub fn get_compressed<'txn>(&self, txn: &'txn RoTxn, key: &str) -> Result<Option<&'txn [u8]>> {
+    Ok(self.database.get(txn, key)?)
+  }
+
   /// Compress an entry and store it
   pub fn put(&self, txn: &mut RwTxn, key: &str, data: &[u8]) -> Result<()> {
-    let compressed_data = lz4_flex::block::compress_prepend_size(data);
+    let compressed_data = compress(data);
     self.database.put(txn, key, &compressed_data)?;
     Ok(())
   }
@@ -462,6 +663,8 @@ impl DatabaseWriter {
 mod tests {
   use std::env::temp_dir;
   use std::sync::mpsc::channel;
+
+  use pretty_assertions::assert_eq;
 
   use super::*;
 
@@ -561,13 +764,13 @@ mod tests {
     writer
       .send(DatabaseWriterMessage::PutMany {
         entries: vec![
-          NativeEntry {
+          CompressedEntry {
             key: "key1".into(),
-            value: vec![1, 2, 3, 3, 3, 3, 3, 3, 4],
+            compressed_value: compress(&[1, 2, 3, 3, 3, 3, 3, 3, 4]),
           },
-          NativeEntry {
+          CompressedEntry {
             key: "key2".into(),
-            value: vec![1, 2, 3, 3, 3, 3, 3, 3, 4],
+            compressed_value: compress(&[1, 2, 3, 3, 3, 3, 3, 3, 4]),
           },
         ],
         resolve: Box::new(move |result| {
@@ -635,7 +838,7 @@ mod tests {
     writer
       .send(DatabaseWriterMessage::Put {
         key: key.into(),
-        value,
+        compressed_value: compress(&value),
         resolve: Box::new(move |result| {
           tx.send(result).unwrap();
         }),
@@ -655,6 +858,152 @@ mod tests {
       })
       .unwrap();
     rx.recv().unwrap().unwrap()
+  }
+
+  /// Hold the writer thread inside a `Get` callback so that every message sent
+  /// before the returned sender is dropped is queued, and handled as one batch.
+  fn pause_writer(writer: &DatabaseWriterHandle) -> std::sync::mpsc::Sender<()> {
+    let (paused_tx, paused_rx) = channel();
+    let (resume_tx, resume_rx) = channel::<()>();
+    writer
+      .send(DatabaseWriterMessage::Get {
+        key: "pause".into(),
+        resolve: Box::new(move |_| {
+          paused_tx.send(()).unwrap();
+          let _ = resume_rx.recv();
+        }),
+      })
+      .unwrap();
+    paused_rx.recv().unwrap();
+    resume_tx
+  }
+
+  fn send_put(
+    writer: &DatabaseWriterHandle,
+    key: &str,
+    value: &[u8],
+  ) -> std::sync::mpsc::Receiver<Result<()>> {
+    let (tx, rx) = channel();
+    writer
+      .send(DatabaseWriterMessage::Put {
+        key: key.into(),
+        compressed_value: compress(value),
+        resolve: Box::new(move |result| tx.send(result).unwrap()),
+      })
+      .unwrap();
+    rx
+  }
+
+  fn test_options(map_size: Option<f64>) -> LMDBOptions {
+    let db_path = temp_dir()
+      .join("lmdb-js-lite")
+      .join(random())
+      .join("lmdb-cache-tests.db");
+    let _ = std::fs::remove_dir_all(&db_path);
+    LMDBOptions {
+      path: db_path.to_str().unwrap().to_string(),
+      async_writes: false,
+      map_size,
+    }
+  }
+
+  #[test]
+  fn database_writer_thread_batches_queued_writes_in_order() {
+    let (writer, reader) = start_make_database_writer(&test_options(None)).unwrap();
+    put_sync(&writer, "deleted", vec![0]);
+
+    let resume = pause_writer(&writer);
+    let puts: Vec<_> = (0..100)
+      .map(|i| send_put(&writer, &format!("key{i}"), &[i as u8; 64]))
+      .collect();
+    let overwritten = send_put(&writer, "key0", &[42; 8]);
+    let (delete_tx, delete_rx) = channel();
+    writer
+      .send(DatabaseWriterMessage::Delete {
+        key: "deleted".into(),
+        resolve: Box::new(move |result| delete_tx.send(result).unwrap()),
+      })
+      .unwrap();
+    let (many_tx, many_rx) = channel();
+    writer
+      .send(DatabaseWriterMessage::PutMany {
+        entries: vec![CompressedEntry {
+          key: "many".into(),
+          compressed_value: compress(&[7; 16]),
+        }],
+        resolve: Box::new(move |result| many_tx.send(result).unwrap()),
+      })
+      .unwrap();
+    let read_after_write = {
+      let (tx, rx) = channel();
+      writer
+        .send(DatabaseWriterMessage::Get {
+          key: "key99".into(),
+          resolve: Box::new(move |result| tx.send(result).unwrap()),
+        })
+        .unwrap();
+      rx
+    };
+    drop(resume);
+
+    for put in puts {
+      put.recv().unwrap().unwrap();
+    }
+    overwritten.recv().unwrap().unwrap();
+    delete_rx.recv().unwrap().unwrap();
+    many_rx.recv().unwrap().unwrap();
+    assert_eq!(
+      read_after_write.recv().unwrap().unwrap(),
+      Some(vec![99; 64])
+    );
+
+    let txn = reader.read_txn().unwrap();
+    assert_eq!(
+      (
+        reader.get(&txn, "key0").unwrap(),
+        reader.get(&txn, "key50").unwrap(),
+        reader.get(&txn, "deleted").unwrap(),
+        reader.get(&txn, "many").unwrap(),
+      ),
+      (
+        Some(vec![42; 8]),
+        Some(vec![50; 64]),
+        None,
+        Some(vec![7; 16])
+      )
+    );
+  }
+
+  #[test]
+  fn database_writer_thread_failed_batch_only_fails_the_failing_write() {
+    let (writer, reader) =
+      start_make_database_writer(&test_options(Some((1024 * 1024) as f64))).unwrap();
+    let too_large: Vec<u8> = (0..4 * 1024 * 1024).map(|_| rand::random()).collect();
+
+    let resume = pause_writer(&writer);
+    let before = send_put(&writer, "before", &[1; 32]);
+    let failing = send_put(&writer, "too-large", &too_large);
+    let after = send_put(&writer, "after", &[2; 32]);
+    drop(resume);
+
+    before.recv().unwrap().unwrap();
+    assert!(matches!(
+      failing.recv().unwrap(),
+      Err(DatabaseWriterError::Heed(heed::Error::Mdb(
+        heed::MdbError::MapFull
+      )))
+    ));
+    after.recv().unwrap().unwrap();
+
+    let txn = reader.read_txn().unwrap();
+    assert_eq!(
+      (
+        reader.get(&txn, "before").unwrap(),
+        reader.get(&txn, "too-large").unwrap(),
+        reader.get(&txn, "after").unwrap(),
+      ),
+      (Some(vec![1; 32]), None, Some(vec![2; 32]))
+    );
   }
 
   #[test]
