@@ -33,6 +33,7 @@ serde_repr = { workspace = true }
 serde-value = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+rustc-hash = { workspace = true }
 xxhash-rust = { workspace = true, features = ["xxh3"] }
 tokio = { workspace = true, features = ["full"] }
 rayon = { workspace = true }

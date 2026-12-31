@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use petgraph::Direction;
@@ -7,6 +5,7 @@ use petgraph::graph::NodeIndex;
 use petgraph::stable_graph::StableDiGraph;
 use petgraph::visit::EdgeRef;
 use petgraph::visit::IntoEdgeReferences;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::types::Asset;
 use crate::types::Dependency;
@@ -30,14 +29,52 @@ pub enum AssetGraphNode {
 
 pub type NodeId = usize;
 
+/// Symbols requested from an asset or dependency node
+pub type RequestedSymbols = FxHashSet<String>;
+
+/// Per-node values indexed directly by [`NodeId`], which is a dense index into `nodes`.
+#[derive(Clone, Debug)]
+struct NodeTable<T>(Vec<Option<T>>);
+
+impl<T> Default for NodeTable<T> {
+  fn default() -> Self {
+    Self(Vec::new())
+  }
+}
+
+impl<T> NodeTable<T> {
+  fn get(&self, node_id: &NodeId) -> Option<&T> {
+    self.0.get(*node_id).and_then(Option::as_ref)
+  }
+
+  fn get_mut(&mut self, node_id: &NodeId) -> Option<&mut T> {
+    self.0.get_mut(*node_id).and_then(Option::as_mut)
+  }
+
+  fn insert(&mut self, node_id: NodeId, value: T) {
+    if self.0.len() <= node_id {
+      self.0.resize_with(node_id + 1, || None);
+    }
+    self.0[node_id] = Some(value);
+  }
+}
+
+impl<T> std::ops::Index<&NodeId> for NodeTable<T> {
+  type Output = T;
+
+  fn index(&self, node_id: &NodeId) -> &T {
+    self.get(node_id).expect("Missing entry for node")
+  }
+}
+
 #[derive(Clone, Debug)]
 pub struct AssetGraph {
   pub graph: StableDiGraph<NodeId, ()>,
   nodes: Vec<AssetGraphNode>,
-  requested_symbols: HashMap<NodeId, HashSet<String>>,
-  dependency_states: HashMap<NodeId, DependencyState>,
-  node_id_to_node_index: HashMap<NodeId, NodeIndex>,
-  content_key_to_node_id: HashMap<String, NodeId>,
+  requested_symbols: NodeTable<RequestedSymbols>,
+  dependency_states: NodeTable<DependencyState>,
+  node_id_to_node_index: NodeTable<NodeIndex>,
+  content_key_to_node_id: FxHashMap<String, NodeId>,
   root_node_id: NodeId,
   node_delta: Vec<NodeId>,
   pub starting_node_count: usize,
@@ -54,7 +91,7 @@ impl AssetGraph {
   pub fn new() -> Self {
     let mut graph = StableDiGraph::new();
 
-    let mut node_id_to_node_index = HashMap::new();
+    let mut node_id_to_node_index = NodeTable::default();
     let nodes = vec![AssetGraphNode::Root];
     let root_node_id = 0;
 
@@ -62,10 +99,10 @@ impl AssetGraph {
 
     AssetGraph {
       graph,
-      requested_symbols: HashMap::new(),
-      dependency_states: HashMap::new(),
+      requested_symbols: NodeTable::default(),
+      dependency_states: NodeTable::default(),
       node_id_to_node_index,
-      content_key_to_node_id: HashMap::new(),
+      content_key_to_node_id: FxHashMap::default(),
       nodes,
       root_node_id,
       node_delta: Vec::new(),
@@ -77,7 +114,7 @@ impl AssetGraph {
   pub fn from(prev_asset_graph: &AssetGraph) -> Self {
     let mut graph = StableDiGraph::new();
 
-    let mut node_id_to_node_index = HashMap::new();
+    let mut node_id_to_node_index = NodeTable::default();
 
     // Add root node to graph
     let root_node_id = prev_asset_graph.root_node_id;
@@ -88,8 +125,8 @@ impl AssetGraph {
       graph,
       node_id_to_node_index,
       root_node_id,
-      requested_symbols: HashMap::new(),
-      dependency_states: HashMap::new(),
+      requested_symbols: NodeTable::default(),
+      dependency_states: NodeTable::default(),
       content_key_to_node_id: prev_asset_graph.content_key_to_node_id.clone(),
       nodes,
       node_delta: Vec::new(),
@@ -177,7 +214,9 @@ impl AssetGraph {
 
   pub fn add_asset(&mut self, asset: Arc<Asset>, cached: bool) -> NodeId {
     let node_id = self.add_node(asset.id.clone(), AssetGraphNode::Asset(asset), cached);
-    self.requested_symbols.insert(node_id, HashSet::new());
+    self
+      .requested_symbols
+      .insert(node_id, RequestedSymbols::default());
     node_id
   }
 
@@ -202,14 +241,17 @@ impl AssetGraph {
     })
   }
 
-  pub fn add_dependency(&mut self, dependency: Dependency, cached: bool) -> NodeId {
+  pub fn add_dependency(&mut self, dependency: impl Into<Arc<Dependency>>, cached: bool) -> NodeId {
+    let dependency = dependency.into();
     let node_id = self.add_node(
       dependency.id(),
-      AssetGraphNode::Dependency(Arc::new(dependency)),
+      AssetGraphNode::Dependency(dependency),
       cached,
     );
 
-    self.requested_symbols.insert(node_id, HashSet::new());
+    self
+      .requested_symbols
+      .insert(node_id, RequestedSymbols::default());
     self.dependency_states.insert(node_id, DependencyState::New);
     node_id
   }
@@ -272,12 +314,26 @@ impl AssetGraph {
       .collect()
   }
 
-  pub fn get_requested_symbols(&self, idx: &NodeId) -> Option<&HashSet<String>> {
+  pub fn get_requested_symbols(&self, idx: &NodeId) -> Option<&RequestedSymbols> {
     self.requested_symbols.get(idx)
   }
 
-  pub fn get_requested_symbols_mut(&mut self, idx: &NodeId) -> Option<&mut HashSet<String>> {
+  pub fn get_requested_symbols_mut(&mut self, idx: &NodeId) -> Option<&mut RequestedSymbols> {
     self.requested_symbols.get_mut(idx)
+  }
+
+  /// Like [`AssetGraph::set_requested_symbol`], but only allocates when the symbol is new.
+  pub fn request_symbol(&mut self, idx: &NodeId, symbol: &str) -> bool {
+    let requested_symbols = self
+      .requested_symbols
+      .get_mut(idx)
+      .expect("Requested symbols should have been initialized");
+
+    if requested_symbols.contains(symbol) {
+      return false;
+    }
+
+    requested_symbols.insert(symbol.to_owned())
   }
 
   pub fn set_requested_symbol(&mut self, idx: &NodeId, symbol: String) -> bool {
@@ -360,6 +416,7 @@ impl std::hash::Hash for AssetGraph {
 
 #[cfg(test)]
 mod tests {
+  use std::collections::HashSet;
   use std::path::PathBuf;
 
   use crate::types::DependencyBuilder;
@@ -389,7 +446,7 @@ mod tests {
       expected
         .into_iter()
         .map(|s| s.into())
-        .collect::<HashSet<String>>()
+        .collect::<RequestedSymbols>()
     );
   }
 
