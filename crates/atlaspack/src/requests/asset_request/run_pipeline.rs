@@ -45,7 +45,7 @@ pub async fn run_pipeline(input: RunPipelineInput) -> anyhow::Result<RunPipeline
     project_root,
   } = input;
 
-  let mut current_asset = asset.clone();
+  let mut current_asset = asset;
   let mut dependencies = Vec::new();
   let mut discovered_assets = Vec::new();
   let mut invalidations = Vec::new();
