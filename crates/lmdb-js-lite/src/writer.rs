@@ -1,6 +1,6 @@
 use std::fs::{create_dir_all, remove_dir_all};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::thread::JoinHandle;
 
 use crossbeam::channel::{Receiver, Sender};
@@ -22,6 +22,8 @@ pub enum DatabaseWriterError {
   Decompress(#[from] lz4_flex::block::DecompressError),
   #[error("Failed to compress entry {0}")]
   Compress(#[from] lz4_flex::block::CompressError),
+  #[error("Failed to compress entry, the compression task did not complete")]
+  CompressionTaskFailed,
 }
 
 #[derive(Clone, Debug, PartialOrd, PartialEq)]
@@ -108,9 +110,9 @@ pub fn start_make_database_writer(
   ))
 }
 
-/// Upper bounds for how many queued writes are grouped into one implicit
-/// transaction. Batches are only formed from messages that are already queued,
-/// so a lone write is never delayed.
+/// Upper bounds for how many queued writes, and how many uncompressed bytes,
+/// are grouped into one implicit transaction. Batches are only formed from
+/// messages that are already queued, so a lone write is never delayed.
 const MAX_BATCH_MESSAGES: usize = 1024;
 const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
@@ -186,17 +188,17 @@ fn handle_message<'a, 'b>(
       resolve(run());
     }
     DatabaseWriterMessage::Put {
-      compressed_value,
+      mut value,
       resolve,
       key,
     } => {
       let mut run = || {
         if let Some(txn) = current_transaction {
-          writer.database.put(txn, &key, &compressed_value)?;
+          writer.database.put(txn, &key, value.get()?)?;
           Ok(())
         } else {
           let mut txn = writer.environment.write_txn()?;
-          writer.database.put(&mut txn, &key, &compressed_value)?;
+          writer.database.put(&mut txn, &key, value.get()?)?;
           txn.commit()?;
           Ok(())
         }
@@ -235,7 +237,10 @@ fn handle_message<'a, 'b>(
         resolve(Ok(()))
       }
     }
-    DatabaseWriterMessage::PutMany { entries, resolve } => {
+    DatabaseWriterMessage::PutMany {
+      mut entries,
+      resolve,
+    } => {
       let mut run = || {
         let mut txn = if let Some(txn) = current_transaction {
           RwTransaction::Borrowed(txn)
@@ -244,14 +249,8 @@ fn handle_message<'a, 'b>(
           RwTransaction::Owned(txn)
         };
 
-        for CompressedEntry {
-          key,
-          compressed_value,
-        } in &entries
-        {
-          writer
-            .database
-            .put(txn.deref_mut(), key, compressed_value)?;
+        for CompressedEntry { key, value } in &mut entries {
+          writer.database.put(txn.deref_mut(), key, value.get()?)?;
         }
 
         if let RwTransaction::Owned(txn) = txn {
@@ -295,10 +294,60 @@ pub fn compress(value: &[u8]) -> Vec<u8> {
   lz4_flex::block::compress_prepend_size(value)
 }
 
+static COMPRESSION_POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
+  rayon::ThreadPoolBuilder::new()
+    .thread_name(|index| format!("lmdb-compression-{index}"))
+    .build()
+    .expect("Failed to start the LMDB compression thread pool")
+});
+
+/// A value that is compressed on a dedicated thread pool after it is sent.
+///
+/// The writer thread receives values in the order they were sent and waits on
+/// each one's compression, so writes are still applied in order while values
+/// are compressed in parallel and off the JavaScript threads.
+pub struct CompressedValue {
+  uncompressed_len: usize,
+  state: CompressedValueState,
+}
+
+enum CompressedValueState {
+  Pending(Receiver<Vec<u8>>),
+  Ready(Vec<u8>),
+}
+
+impl CompressedValue {
+  /// Start compressing `value` (see [`compress`]) on the compression pool
+  pub fn compress(value: Vec<u8>) -> Self {
+    let uncompressed_len = value.len();
+    let (tx, rx) = crossbeam::channel::bounded(1);
+    COMPRESSION_POOL.spawn(move || {
+      let _ = tx.send(compress(&value));
+    });
+    Self {
+      uncompressed_len,
+      state: CompressedValueState::Pending(rx),
+    }
+  }
+
+  /// Wait for the compressed bytes
+  fn get(&mut self) -> Result<&[u8]> {
+    if let CompressedValueState::Pending(rx) = &self.state {
+      let compressed = rx
+        .recv()
+        .map_err(|_| DatabaseWriterError::CompressionTaskFailed)?;
+      self.state = CompressedValueState::Ready(compressed);
+    }
+    match &self.state {
+      CompressedValueState::Ready(compressed) => Ok(compressed),
+      CompressedValueState::Pending(_) => unreachable!(),
+    }
+  }
+}
+
 pub struct CompressedEntry {
   pub key: String,
-  /// Output of [`compress`]
-  pub compressed_value: Vec<u8>,
+  pub value: CompressedValue,
 }
 
 pub enum DatabaseWriterMessage {
@@ -306,12 +355,9 @@ pub enum DatabaseWriterMessage {
     key: String,
     resolve: ResolveCallback<Option<Vec<u8>>>,
   },
-  /// Values are compressed by the sender, see [`compress`], so that
-  /// compression runs on the calling threads in parallel rather than on the
-  /// single writer thread.
   Put {
     key: String,
-    compressed_value: Vec<u8>,
+    value: CompressedValue,
     resolve: ResolveCallback<()>,
   },
   PutMany {
@@ -332,30 +378,18 @@ pub enum DatabaseWriterMessage {
 }
 
 enum WriteOp {
-  Put {
-    key: String,
-    compressed_value: Vec<u8>,
-  },
-  PutMany {
-    entries: Vec<CompressedEntry>,
-  },
-  Delete {
-    key: String,
-  },
+  Put { key: String, value: CompressedValue },
+  PutMany { entries: Vec<CompressedEntry> },
+  Delete { key: String },
 }
 
 impl WriteOp {
-  fn apply(&self, writer: &DatabaseWriter, txn: &mut RwTxn) -> Result<()> {
+  fn apply(&mut self, writer: &DatabaseWriter, txn: &mut RwTxn) -> Result<()> {
     match self {
-      WriteOp::Put {
-        key,
-        compressed_value,
-      } => writer.database.put(txn, key, compressed_value)?,
+      WriteOp::Put { key, value } => writer.database.put(txn, key, value.get()?)?,
       WriteOp::PutMany { entries } => {
-        for entry in entries {
-          writer
-            .database
-            .put(txn, &entry.key, &entry.compressed_value)?;
+        for CompressedEntry { key, value } in entries {
+          writer.database.put(txn, key, value.get()?)?;
         }
       }
       WriteOp::Delete { key } => {
@@ -367,13 +401,10 @@ impl WriteOp {
 
   fn size(&self) -> usize {
     match self {
-      WriteOp::Put {
-        key,
-        compressed_value,
-      } => key.len() + compressed_value.len(),
+      WriteOp::Put { key, value } => key.len() + value.uncompressed_len,
       WriteOp::PutMany { entries } => entries
         .iter()
-        .map(|entry| entry.key.len() + entry.compressed_value.len())
+        .map(|entry| entry.key.len() + entry.value.uncompressed_len)
         .sum(),
       WriteOp::Delete { key } => key.len(),
     }
@@ -394,13 +425,10 @@ impl PendingWrite {
     match message {
       DatabaseWriterMessage::Put {
         key,
-        compressed_value,
+        value,
         resolve,
       } => Ok(Self {
-        op: WriteOp::Put {
-          key,
-          compressed_value,
-        },
+        op: WriteOp::Put { key, value },
         resolve,
       }),
       DatabaseWriterMessage::PutMany { entries, resolve } => Ok(Self {
@@ -447,16 +475,16 @@ impl WriteBatch {
       return;
     }
 
-    let run_batch = || -> Result<()> {
+    let run_batch = |writes: &mut [PendingWrite]| -> Result<()> {
       let mut txn = writer.environment.write_txn()?;
-      for write in &self.writes {
+      for write in writes {
         write.op.apply(writer, &mut txn)?;
       }
       txn.commit()?;
       Ok(())
     };
 
-    match run_batch() {
+    match run_batch(&mut self.writes) {
       Ok(()) => {
         for write in self.writes.drain(..) {
           (write.resolve)(Ok(()));
@@ -471,8 +499,8 @@ impl WriteBatch {
           "Batched write of {} entries failed, retrying individually: {err}",
           self.writes.len()
         );
-        for write in self.writes.drain(..) {
-          let run = || -> Result<()> {
+        for mut write in self.writes.drain(..) {
+          let mut run = || -> Result<()> {
             let mut txn = writer.environment.write_txn()?;
             write.op.apply(writer, &mut txn)?;
             txn.commit()?;
@@ -768,11 +796,11 @@ mod tests {
         entries: vec![
           CompressedEntry {
             key: "key1".into(),
-            compressed_value: compress(&[1, 2, 3, 3, 3, 3, 3, 3, 4]),
+            value: CompressedValue::compress(vec![1, 2, 3, 3, 3, 3, 3, 3, 4]),
           },
           CompressedEntry {
             key: "key2".into(),
-            compressed_value: compress(&[1, 2, 3, 3, 3, 3, 3, 3, 4]),
+            value: CompressedValue::compress(vec![1, 2, 3, 3, 3, 3, 3, 3, 4]),
           },
         ],
         resolve: Box::new(move |result| {
@@ -840,7 +868,7 @@ mod tests {
     writer
       .send(DatabaseWriterMessage::Put {
         key: key.into(),
-        compressed_value: compress(&value),
+        value: CompressedValue::compress(value),
         resolve: Box::new(move |result| {
           tx.send(result).unwrap();
         }),
@@ -889,7 +917,7 @@ mod tests {
     writer
       .send(DatabaseWriterMessage::Put {
         key: key.into(),
-        compressed_value: compress(value),
+        value: CompressedValue::compress(value.to_vec()),
         resolve: Box::new(move |result| tx.send(result).unwrap()),
       })
       .unwrap();
@@ -939,7 +967,7 @@ mod tests {
       .send(DatabaseWriterMessage::PutMany {
         entries: vec![CompressedEntry {
           key: "many".into(),
-          compressed_value: compress(&[7; 16]),
+          value: CompressedValue::compress(vec![7; 16]),
         }],
         resolve: Box::new(move |result| many_tx.send(result).unwrap()),
       })
@@ -1045,7 +1073,7 @@ mod tests {
       writer
         .send(DatabaseWriterMessage::Put {
           key: key.clone(),
-          compressed_value: compress(&[i]),
+          value: CompressedValue::compress(vec![i]),
           resolve: Box::new(move |result| {
             result.unwrap();
             let txn = reader.read_txn().unwrap();

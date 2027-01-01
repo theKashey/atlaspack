@@ -18,10 +18,11 @@
 //! - [`DatabaseWriter`] - The native LMDB handle
 //! - [`DatabaseWriterHandle`] - The message channel onto a writer thread
 //!
-//! Because we want to avoid blocking JavaScript threads acquiring the write
-//! lock, all writes are sent to a single writer thread. Values are compressed
-//! on the calling thread before being sent, so compression runs in parallel
-//! across JavaScript threads. Writes that queue up on the writer thread while
+//! Because we want to avoid blocking JavaScript threads waiting on write
+//! compression and acquiring the write lock, all writes are sent to a single
+//! writer thread. Values are copied on the calling thread and compressed in
+//! parallel on a dedicated thread pool, while the writer thread applies writes
+//! in the order they were sent. Writes that queue up on the writer thread while
 //! no explicit write transaction is open are committed together in a single
 //! transaction, and resolved only after that transaction commits.
 //!
@@ -40,6 +41,7 @@
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::ops::DerefMut;
 use std::path::Path;
 use std::sync::LazyLock;
 use std::sync::{Arc, Weak};
@@ -53,10 +55,10 @@ use tracing::Level;
 pub use crate::writer::LMDBOptions;
 pub mod writer;
 use crate::writer::{
-  CompressedEntry, DatabaseWriterError, DatabaseWriterMessage, compress, start_make_database_writer,
+  CompressedEntry, CompressedValue, DatabaseWriterError, DatabaseWriterMessage,
+  start_make_database_writer,
 };
 pub use crate::writer::{DatabaseWriter, DatabaseWriterHandle};
-use rayon::prelude::*;
 
 #[cfg(not(test))]
 type Buffer = napi::bindgen_prelude::Buffer;
@@ -230,25 +232,13 @@ impl LMDBJsLite {
       return Ok(env.get_null()?.into_unknown());
     };
 
-    let (size, block) = lz4_flex::block::uncompressed_size(compressed)
-      .map_err(|err| napi_error(anyhow!(DatabaseWriterError::from(err))))?;
-    // Empty files that exist in the db have no size
-    if size == 0 {
-      // We must avoid calling create_buffer with a size of 0 as it will panic
-      return Ok(env.create_buffer_with_data(Vec::new())?.into_unknown());
-    }
-
-    let mut result = env.create_buffer(size)?;
-    let written = lz4_flex::block::decompress_into(block, &mut result)
-      .map_err(|err| napi_error(anyhow!(DatabaseWriterError::from(err))))?;
-    if written != size {
-      // `DatabaseWriter::get` truncates to the decompressed length
-      return Ok(
-        env
-          .create_buffer_with_data(result[..written].to_vec())?
-          .into_unknown(),
-      );
-    }
+    let result = match decompress_entry(compressed, |size| env.create_buffer(size))? {
+      // Empty files that exist in the db have no size. We must avoid calling
+      // create_buffer with a size of 0 as it will panic
+      DecompressedEntry::Empty => env.create_buffer_with_data(Vec::new())?,
+      DecompressedEntry::Allocated(buffer) => buffer,
+      DecompressedEntry::Truncated(value) => env.create_buffer_with_data(value)?,
+    };
     Ok(result.into_unknown())
   }
 
@@ -278,15 +268,14 @@ impl LMDBJsLite {
     let database_handle = &self.inner;
     let (deferred, promise) = env.create_deferred()?;
 
-    let values: Vec<&[u8]> = entries.iter().map(|entry| &entry.value[..]).collect();
-    let compressed_values: Vec<Vec<u8>> = values.par_iter().map(|value| compress(value)).collect();
     let message = DatabaseWriterMessage::PutMany {
       entries: entries
         .into_iter()
-        .zip(compressed_values)
-        .map(|(entry, compressed_value)| CompressedEntry {
+        .map(|entry| CompressedEntry {
+          // Copied so that the stored value can't change if JavaScript mutates
+          // the buffer after this call
+          value: CompressedValue::compress(entry.value.to_vec()),
           key: entry.key,
-          compressed_value,
         })
         .collect(),
       resolve: Box::new(|value| {
@@ -309,7 +298,7 @@ impl LMDBJsLite {
 
     let message = DatabaseWriterMessage::Put {
       key,
-      compressed_value: compress(&data),
+      value: CompressedValue::compress(data.to_vec()),
       resolve: Box::new(|value| match value {
         Ok(value) => deferred.resolve(move |_| Ok(value)),
         Err(err) => deferred.reject(napi_error(anyhow!("Failed to write {err}"))),
@@ -329,7 +318,7 @@ impl LMDBJsLite {
 
     let message = DatabaseWriterMessage::Put {
       key,
-      compressed_value: compress(&data),
+      value: CompressedValue::compress(data.to_vec()),
       resolve: Box::new(|_| {}),
     };
     database_handle
@@ -440,6 +429,37 @@ impl LMDBJsLite {
   }
 }
 
+#[derive(Debug, PartialEq)]
+enum DecompressedEntry<B> {
+  Empty,
+  Allocated(B),
+  /// The entry decompressed to fewer bytes than its recorded size.
+  /// `DatabaseWriter::get` returns the decompressed bytes in that case, so this
+  /// does too.
+  Truncated(Vec<u8>),
+}
+
+/// Decompress a stored entry directly into a buffer from `allocate`, which is
+/// called with the entry's recorded uncompressed size unless it is empty.
+fn decompress_entry<B: DerefMut<Target = [u8]>>(
+  compressed: &[u8],
+  allocate: impl FnOnce(usize) -> napi::Result<B>,
+) -> napi::Result<DecompressedEntry<B>> {
+  let decompress_error = |err| napi_error(anyhow!(DatabaseWriterError::from(err)));
+  let (size, block) = lz4_flex::block::uncompressed_size(compressed).map_err(decompress_error)?;
+  if size == 0 {
+    lz4_flex::block::decompress_into(block, &mut []).map_err(decompress_error)?;
+    return Ok(DecompressedEntry::Empty);
+  }
+
+  let mut buffer = allocate(size)?;
+  let written = lz4_flex::block::decompress_into(block, &mut buffer).map_err(decompress_error)?;
+  if written != size {
+    return Ok(DecompressedEntry::Truncated(buffer[..written].to_vec()));
+  }
+  Ok(DecompressedEntry::Allocated(buffer))
+}
+
 impl LMDBJsLite {
   /// On the main thread, we either start a new read transaction on each read, or use the currently
   /// active read transaction.
@@ -458,8 +478,67 @@ impl LMDBJsLite {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::writer::compress;
+  use pretty_assertions::assert_eq;
   use std::env::temp_dir;
   use std::sync::mpsc::channel;
+
+  fn with_recorded_size(compressed: &[u8], size: u32) -> Vec<u8> {
+    let mut entry = compressed.to_vec();
+    entry[..4].copy_from_slice(&size.to_le_bytes());
+    entry
+  }
+
+  #[test]
+  fn decompress_entry_decompresses_into_allocated_buffer() {
+    let value: Vec<u8> = (0..10_000u32).map(|i| (i % 7) as u8).collect();
+    let compressed = compress(&value);
+
+    let mut allocated_size = None;
+    let result = decompress_entry(&compressed, |size| {
+      allocated_size = Some(size);
+      Ok(vec![0; size])
+    })
+    .unwrap();
+
+    assert_eq!(
+      (result, allocated_size),
+      (DecompressedEntry::Allocated(value), Some(10_000))
+    );
+  }
+
+  #[test]
+  fn decompress_entry_does_not_allocate_for_empty_values() {
+    let result = decompress_entry(&compress(&[]), |_| -> napi::Result<Vec<u8>> {
+      panic!("should not allocate")
+    })
+    .unwrap();
+
+    assert_eq!(result, DecompressedEntry::Empty);
+  }
+
+  #[test]
+  fn decompress_entry_truncates_when_recorded_size_is_larger() {
+    let value = vec![1, 2, 3, 3, 3, 3, 3, 3, 4];
+    let entry = with_recorded_size(&compress(&value), value.len() as u32 + 10);
+
+    let result = decompress_entry(&entry, |size| Ok(vec![0; size])).unwrap();
+
+    assert_eq!(result, DecompressedEntry::Truncated(value.clone()));
+    assert_eq!(
+      lz4_flex::block::decompress_size_prepended(&entry).unwrap(),
+      value
+    );
+  }
+
+  #[test]
+  fn decompress_entry_fails_when_recorded_size_is_smaller() {
+    let value = vec![1, 2, 3, 3, 3, 3, 3, 3, 4];
+    let entry = with_recorded_size(&compress(&value), value.len() as u32 - 1);
+
+    assert!(decompress_entry(&entry, |size| Ok(vec![0; size])).is_err());
+    assert!(lz4_flex::block::decompress_size_prepended(&entry).is_err());
+  }
 
   #[test]
   fn create_database() {
@@ -500,7 +579,7 @@ mod tests {
     write
       .send(DatabaseWriterMessage::Put {
         key: String::from("key"),
-        compressed_value: compress(&[1, 2, 3, 4]),
+        value: CompressedValue::compress(vec![1, 2, 3, 4]),
         resolve: Box::new(|_| {}),
       })
       .unwrap();

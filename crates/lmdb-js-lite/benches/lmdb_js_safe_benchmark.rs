@@ -12,7 +12,8 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use lmdb_js_lite::writer::{
-  DatabaseWriterHandle, DatabaseWriterMessage, LMDBOptions, compress, start_make_database_writer,
+  CompressedValue, DatabaseWriterHandle, DatabaseWriterMessage, LMDBOptions,
+  start_make_database_writer,
 };
 
 const PRODUCERS: usize = 8;
@@ -94,7 +95,7 @@ fn send_put(
   handle
     .send(DatabaseWriterMessage::Put {
       key,
-      compressed_value: compress(value),
+      value: CompressedValue::compress(value.to_vec()),
       resolve,
     })
     .unwrap();
