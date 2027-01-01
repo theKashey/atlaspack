@@ -333,6 +333,43 @@ impl SourceMap {
     }
   }
 
+  /// Drops every source not in `keep`, with its content, preserving the order of the rest.
+  /// Returns the new index of each entry of `keep`. Mappings are not updated.
+  fn retain_sources(&mut self, keep: &[u32]) -> Vec<u32> {
+    let len = self.inner.sources.len();
+    let mut new_index = vec![u32::MAX; len];
+    let mut kept = 0;
+    for &i in keep {
+      if new_index[i as usize] == u32::MAX {
+        new_index[i as usize] = 0;
+        kept += 1;
+      }
+    }
+    if kept == len {
+      return keep.to_vec();
+    }
+
+    let sources = std::mem::take(&mut self.inner.sources);
+    let mut contents = std::mem::take(&mut self.inner.sources_content).into_iter();
+    self.inner.sources.reserve(kept);
+    for (i, source) in sources.into_iter().enumerate() {
+      let content = contents.next();
+      if new_index[i] == u32::MAX {
+        continue;
+      }
+      new_index[i] = self.inner.sources.len() as u32;
+      self.inner.sources.push(source);
+      if let Some(content) = content {
+        self.inner.sources_content.push(content);
+      }
+    }
+    if let Some(indexes) = self.indexes.as_deref_mut() {
+      indexes.sources.clear();
+    }
+
+    keep.iter().map(|&i| new_index[i as usize]).collect()
+  }
+
   pub fn add_sources<I: AsRef<str>>(&mut self, sources: Vec<I>) -> Vec<u32> {
     self.inner.sources.reserve(sources.len());
     let mut result_vec = Vec::with_capacity(sources.len());
@@ -577,7 +614,28 @@ impl SourceMap {
     Ok(())
   }
 
+  /// Maps every original position of this map through `original_sourcemap`, so the result
+  /// points at `original_sourcemap`'s sources. This map's own sources are kept, with no
+  /// mappings left on them.
   pub fn extends(&mut self, original_sourcemap: &mut SourceMap) -> Result<(), SourceMapError> {
+    self.extends_impl(original_sourcemap, false)
+  }
+
+  /// Same as `extends`, but also drops this map's own sources and their content, which no
+  /// mapping refers to afterwards. Optimizers parse their input as one anonymous source with
+  /// the whole input as its content, so keeping them puts a copy of the input into the map.
+  pub fn extends_and_drop_own_sources(
+    &mut self,
+    original_sourcemap: &mut SourceMap,
+  ) -> Result<(), SourceMapError> {
+    self.extends_impl(original_sourcemap, true)
+  }
+
+  fn extends_impl(
+    &mut self,
+    original_sourcemap: &mut SourceMap,
+    drop_own_sources: bool,
+  ) -> Result<(), SourceMapError> {
     self
       .inner
       .sources
@@ -585,6 +643,9 @@ impl SourceMap {
     let mut source_indexes = Vec::with_capacity(original_sourcemap.inner.sources.len());
     for s in original_sourcemap.inner.sources.iter() {
       source_indexes.push(self.add_source(s));
+    }
+    if drop_own_sources {
+      source_indexes = self.retain_sources(&source_indexes);
     }
 
     self
@@ -1351,11 +1412,15 @@ mod tests {
         }
         8 => {
           // Optimizer shape: map this map's original positions through another map.
+          let drop_own_sources = rng.below(2) == 0;
           let mut original = random_map(&mut rng, pool, &root, name_index)?;
           let original_names = original.get_names().clone();
           let original_sources = original.get_sources().clone();
           for s in original_sources.iter() {
             linear_add(&mut model.sources, s);
+          }
+          if drop_own_sources {
+            model.sources.retain(|s| original_sources.contains(s));
           }
           for n in original_names.iter() {
             linear_add(&mut model.names, n);
@@ -1378,7 +1443,11 @@ mod tests {
               }
             }
           }
-          sm.extends(&mut original)?;
+          if drop_own_sources {
+            sm.extends_and_drop_own_sources(&mut original)?;
+          } else {
+            sm.extends(&mut original)?;
+          }
         }
         9 => {
           sm = map_from_buffer(&root, &sm.to_buffer_vec()?, name_index)?;
@@ -1418,6 +1487,85 @@ mod tests {
       for seed in 151..=200 {
         run_script(seed, 400, 500, name_index)?;
       }
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn extends_and_drop_own_sources_keeps_only_the_original_sources() -> anyhow::Result<()> {
+    let root = PathBuf::from("/root");
+    let mut packaged = SourceMap::from_json(
+      &root,
+      r#"{
+        "mappings": "AAAA;ACAA",
+        "names": [],
+        "sources": ["a.js", "b.js"],
+        "sourcesContent": ["let a;", "let b;"]
+      }"#,
+    )?;
+    for name_index in [false, true] {
+      let mut optimized = SourceMap::from_json(
+        &root,
+        r#"{
+          "mappings": "AAAA,KACA",
+          "names": [],
+          "sources": ["<anon>"],
+          "sourcesContent": ["let a;\nlet b;"]
+        }"#,
+      )?;
+      optimized.set_name_index(name_index);
+      let mut kept = optimized.clone();
+      kept.extends(&mut packaged)?;
+      optimized.extends_and_drop_own_sources(&mut packaged)?;
+
+      assert_eq!(
+        (kept.get_sources(), kept.get_mappings()),
+        (
+          &vec![
+            String::from("<anon>"),
+            String::from("a.js"),
+            String::from("b.js")
+          ],
+          vec![
+            Mapping {
+              generated_line: 0,
+              generated_column: 0,
+              original: Some(OriginalLocation::new(0, 0, 1, None)),
+            },
+            Mapping {
+              generated_line: 0,
+              generated_column: 5,
+              original: Some(OriginalLocation::new(0, 0, 2, None)),
+            },
+          ]
+        )
+      );
+
+      assert_eq!(
+        (
+          optimized.get_sources(),
+          optimized.get_sources_content(),
+          optimized.get_mappings()
+        ),
+        (
+          &vec![String::from("a.js"), String::from("b.js")],
+          &vec![String::from("let a;"), String::from("let b;")],
+          vec![
+            Mapping {
+              generated_line: 0,
+              generated_column: 0,
+              original: Some(OriginalLocation::new(0, 0, 0, None)),
+            },
+            Mapping {
+              generated_line: 0,
+              generated_column: 5,
+              original: Some(OriginalLocation::new(0, 0, 1, None)),
+            },
+          ]
+        )
+      );
+      assert_eq!(optimized.get_source_index("b.js")?, Some(1));
+      assert_eq!(optimized.get_source_index("<anon>")?, None);
     }
     Ok(())
   }

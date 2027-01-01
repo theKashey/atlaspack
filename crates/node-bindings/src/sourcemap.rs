@@ -326,11 +326,19 @@ impl JsSourceMap {
   }
 
   #[napi]
-  pub fn extends(&mut self, original_sourcemap: &mut JsSourceMap) -> Result<()> {
-    self
-      .source_map
-      .extends(&mut original_sourcemap.source_map)
-      .map_err(to_napi_error)
+  pub fn extends(
+    &mut self,
+    original_sourcemap: &mut JsSourceMap,
+    drop_own_sources: Option<bool>,
+  ) -> Result<()> {
+    if drop_own_sources.unwrap_or(false) {
+      self
+        .source_map
+        .extends_and_drop_own_sources(&mut original_sourcemap.source_map)
+    } else {
+      self.source_map.extends(&mut original_sourcemap.source_map)
+    }
+    .map_err(to_napi_error)
   }
 
   #[napi]

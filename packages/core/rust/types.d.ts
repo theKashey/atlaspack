@@ -398,7 +398,10 @@ export class SourceMap {
     generatedColumnOffset: number,
   ): void;
   addEmptyMap(source: string, sourceContent: string, lineOffset: number): void;
-  extends(originalSourcemap: SourceMap): void;
+  extends(
+    originalSourcemap: SourceMap,
+    dropOwnSources?: boolean | undefined | null,
+  ): void;
   findClosestMapping(
     generatedLine: number,
     generatedColumn: number,

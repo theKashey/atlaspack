@@ -555,12 +555,13 @@ describe('sourcemaps', function () {
     let sourceMap = new SourceMap('/');
     sourceMap.addVLQMap(map);
     let mapData = sourceMap.getMap();
-    assert.equal(mapData.sources.length, 4);
+    assert.deepEqual(mapData.sources, [
+      'index.js',
+      'local.js',
+      'utils/util.js',
+    ]);
 
     for (let source of mapData.sources) {
-      if (source === '<anon>') {
-        continue;
-      }
       assert(
         await inputFS.exists(path.resolve(distDir + sourceRoot + source)),
         'combining sourceRoot and sources object should resolve to the original file',
@@ -911,7 +912,7 @@ describe('sourcemaps', function () {
       sourceMap.addVLQMap(map);
 
       let mapData = sourceMap.getMap();
-      assert.equal(mapData.sources.length, shouldOptimize ? 2 : 1);
+      assert.deepEqual(mapData.sources, ['style.scss']);
       let index = mapData.sources.indexOf('style.scss');
       assert.strictEqual(mapData.sources[index], 'style.scss');
 
@@ -1223,7 +1224,7 @@ describe('sourcemaps', function () {
 
     let map = sourcemapData.map;
     assert.equal(map.sourceRoot, '../test/integration/sourcemap-existing/');
-    assert.deepEqual(map.sources, ['index.js', 'sum.js', 'sum.ts']);
+    assert.deepEqual(map.sources, ['index.js', 'sum.ts']);
 
     for (let source of map.sources) {
       if (path.extname(source) !== '.ts') {
@@ -1236,7 +1237,7 @@ describe('sourcemaps', function () {
       }
     }
 
-    assert.equal(map.sourcesContent[2], 'module.exports = (a, b) => a + b');
+    assert.equal(map.sourcesContent[1], 'module.exports = (a, b) => a + b');
   });
 
   it('should load inline sourcemaps of libraries', async function () {
@@ -1255,7 +1256,7 @@ describe('sourcemaps', function () {
 
     let map = sourcemapData.map;
     assert.equal(map.sourceRoot, '../test/integration/sourcemap-inline/');
-    assert.deepEqual(map.sources, ['index.js', 'sum.js', 'sum.ts']);
+    assert.deepEqual(map.sources, ['index.js', 'sum.ts']);
 
     for (let source of map.sources) {
       if (path.extname(source) !== '.ts') {
@@ -1267,7 +1268,7 @@ describe('sourcemaps', function () {
         );
       }
     }
-    assert.equal(map.sourcesContent[2], 'module.exports = (a, b) => a + b\n');
+    assert.equal(map.sourcesContent[1], 'module.exports = (a, b) => a + b\n');
   });
 
   it('should load referenced contents of sourcemaps', async function () {
@@ -1290,7 +1291,7 @@ describe('sourcemaps', function () {
       '../test/integration/sourcemap-external-contents/',
     );
 
-    assert.equal(map.sources.length, 3);
+    assert.deepEqual(map.sources, ['index.js', 'sum.coffee']);
 
     for (let source of map.sources) {
       assert(

@@ -65,7 +65,7 @@ export default class NodeSourceMap extends SourceMap {
     let inputSourceMap: SourceMap = Buffer.isBuffer(input)
       ? new NodeSourceMap(this.projectRoot, input)
       : input;
-    this.sourceMapInstance.extends(inputSourceMap.sourceMapInstance);
+    this.sourceMapInstance.extends(inputSourceMap.sourceMapInstance, true);
     return this;
   }
 

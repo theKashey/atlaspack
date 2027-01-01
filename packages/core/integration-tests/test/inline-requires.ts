@@ -218,8 +218,7 @@ describe('inline requires', () => {
     );
 
     expect(map.sources).toContain('inline-requires/index.js');
-    const anonIndex = map.sources.indexOf('<anon>');
-    expect(anonIndex === -1 ? null : map.sourcesContent[anonIndex]).toBe(null);
+    expect(map.sources).not.toContain('<anon>');
   });
 
   it('produces valid code', async () => {
