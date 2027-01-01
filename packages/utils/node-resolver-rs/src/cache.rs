@@ -194,7 +194,12 @@ impl Cache {
     let root = self
       .ancestor_files_root
       .get_or_init(|| project_root.to_path_buf());
-    (root.as_os_str() == project_root.as_os_str()).then_some(memo)
+    let same_root = root.as_os_str() == project_root.as_os_str();
+    debug_assert!(
+      same_root,
+      "resolver cache shared between project roots {root:?} and {project_root:?}"
+    );
+    same_root.then_some(memo)
   }
 
   pub fn clear(&self) {
