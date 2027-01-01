@@ -187,6 +187,127 @@ describe('BundleGraph', () => {
   });
 });
 
+describe('BundleGraph read-only caches', () => {
+  it('resolve symbols the same as without caches on random graphs', () => {
+    let random = mulberry32(0xcafe);
+    let symbols = ['e0', 'e1', 'e2', 'e3', 'default', '*', 'missing'];
+    let resolutions = 0;
+    for (let round = 0; round < 100; round++) {
+      let {opts, assets, bundles} = randomSymbolGraph(random, 6 + (round % 10));
+      let uncached = new BundleGraph(opts);
+      let cached = new BundleGraph(opts);
+      cached.enableReadOnlyCaches();
+
+      let describe = (r: any) => ({...r, asset: r.asset.id});
+      // Twice, so the second pass is served from the caches.
+      for (let pass = 0; pass < 2; pass++) {
+        for (let boundary of [null, ...bundles]) {
+          for (let asset of assets) {
+            for (let symbol of symbols) {
+              assert.deepEqual(
+                describe(cached.getSymbolResolution(asset, symbol, boundary)),
+                describe(uncached.getSymbolResolution(asset, symbol, boundary)),
+                `round ${round}, ${asset.id} ${symbol} in ${boundary?.id}`,
+              );
+              resolutions++;
+            }
+          }
+        }
+      }
+    }
+    assert(resolutions > 0);
+  });
+});
+
+// Assets whose dependencies only point at later assets (so reexports can't
+// cycle), with reexported, renamed, wildcard, non-static and excluded
+// dependencies, and two bundles containing random subsets of the assets.
+function randomSymbolGraph(random: () => number, size: number) {
+  let graph: ContentGraph<any, number> = new ContentGraph();
+  let pick = <T>(list: Array<T>): T => list[Math.floor(random() * list.length)];
+  let assets: Array<any> = [];
+  let assetNodeIds: Array<number> = [];
+  for (let i = 0; i < size; i++) {
+    let id = `a${i}`;
+    let assetSymbols = new Map<string, any>();
+    for (let k = 0; k < 4; k++) {
+      if (random() < 0.8) {
+        let local = random() < 0.5 ? `$a${i}$v${k}` : `$a${i}$r${pick([0, 1])}`;
+        assetSymbols.set(`e${k}`, {local, loc: {k}});
+      }
+    }
+    if (random() < 0.2) {
+      assetSymbols.set('*', {local: `$a${i}$exports`, loc: null});
+    }
+    let value = {id, symbols: random() < 0.05 ? null : assetSymbols};
+    assets.push(value);
+    assetNodeIds.push(
+      graph.addNodeByContentKey(id, {id, type: 'asset', value}),
+    );
+  }
+
+  for (let i = 0; i < size - 1; i++) {
+    let count = Math.floor(random() * 8);
+    for (let n = 0; n < count; n++) {
+      let id = `a${i}d${n}`;
+      let depSymbols: Map<string, any> | null = null;
+      if (random() < 0.9) {
+        depSymbols = new Map();
+        if (random() < 0.2) {
+          depSymbols.set('*', {local: '*', loc: null});
+        }
+        for (let m = 0; m < 3; m++) {
+          depSymbols.set(pick(['e0', 'e1', 'e2', 'e3', 'default']), {
+            local:
+              random() < 0.6 ? `$a${i}$r${pick([0, 1])}` : `$a${i}$x${n}${m}`,
+            loc: null,
+          });
+        }
+      }
+      let depNodeId = graph.addNodeByContentKey(id, {
+        id,
+        type: 'dependency',
+        value: {id, symbols: depSymbols, meta: {hasExportStar: random() < 0.1}},
+        excluded: random() < 0.1,
+      });
+      graph.addEdge(assetNodeIds[i], depNodeId);
+      let target = i + 1 + Math.floor(random() * (size - i - 1));
+      if (random() < 0.95) {
+        graph.addEdge(depNodeId, assetNodeIds[target]);
+      }
+    }
+  }
+
+  let bundles: Array<any> = [];
+  for (let b = 0; b < 2; b++) {
+    let id = `b${b}`;
+    let value = {id};
+    bundles.push(value);
+    let bundleNodeId = graph.addNodeByContentKey(id, {
+      id,
+      type: 'bundle',
+      value,
+    });
+    for (let assetNodeId of assetNodeIds) {
+      if (random() < 0.6) {
+        graph.addEdge(bundleNodeId, assetNodeId, bundleGraphEdgeTypes.contains);
+      }
+    }
+  }
+
+  return {
+    opts: {
+      graph,
+      publicIdByAssetId: new Map(),
+      assetPublicIds: new Set<string>(),
+      bundleContentHashes: new Map(),
+      conditions: new Map(),
+    },
+    assets,
+    bundles,
+  };
+}
+
 // Reference definition of getReferencedAssets: check every candidate asset
 // against every bundle reachable from each sibling bundle.
 function stockReferencedAssets(bundleGraph: BundleGraph, bundle: any) {

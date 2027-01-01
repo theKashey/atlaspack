@@ -6,7 +6,10 @@ import type {
   TraversalActions,
 } from '@atlaspack/types';
 import assert from 'assert';
+import fs from 'fs';
+import os from 'os';
 import path from 'path';
+import vm from 'vm';
 import nullthrows from 'nullthrows';
 import {normalizePath} from '@atlaspack/utils';
 import {createWorkerFarm} from '@atlaspack/core';
@@ -29,7 +32,7 @@ import {
   fsFixture,
   getBundleContents,
 } from '@atlaspack/test-utils';
-import {OverlayFS} from '@atlaspack/fs';
+import {NodeFS, OverlayFS} from '@atlaspack/fs';
 
 [false, true].forEach((exportsRebindingOptimisation) => {
   describe(`scope hoisting with exports rebinding optimisation: ${exportsRebindingOptimisation}`, function () {
@@ -7361,5 +7364,88 @@ import {OverlayFS} from '@atlaspack/fs';
         assert.deepEqual(result, ['two']);
       });
     });
+  });
+});
+
+describe('scope hoisting with long-lived workers', function () {
+  it('resolves changed reexports in later builds with long-lived workers', async function () {
+    // Remote workers only, so packaging runs on the workers' copies of the
+    // graph. They can't use the in-memory test file systems, so use disk.
+    let workerFarm = createWorkerFarm({
+      maxConcurrentWorkers: 1,
+      useLocalWorker: false,
+    });
+    let testDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'atlaspack-packager-read-only-caches-'),
+    );
+    let nodeFS = new NodeFS();
+    await fsFixture(nodeFS, testDir)`
+      yarn.lock:
+
+      index.js:
+        import {a, b} from './barrel';
+        output = [a, b];
+
+      barrel.js:
+        export {x as a} from './x';
+        export {y as b} from './y';
+        export {z} from './z';
+        export {w} from './w';
+
+      x.js:
+        export const x = 'x';
+
+      y.js:
+        export const y = 'y';
+
+      z.js:
+        export const z = 'z';
+
+      w.js:
+        export const w = 'w';
+    `;
+
+    let runOutput = (event: any) => {
+      assert.equal(event.type, 'buildSuccess');
+      let [bundle] = event.bundleGraph.getBundles();
+      let context: {output?: unknown} = {};
+      vm.runInNewContext(fs.readFileSync(bundle.filePath, 'utf8'), context);
+      return context.output;
+    };
+
+    let b = _bundler(path.join(testDir, 'index.js'), {
+      inputFS: nodeFS,
+      outputFS: nodeFS,
+      workerFarm,
+      mode: 'production',
+      shouldDisableCache: true,
+      cacheDir: path.join(testDir, '.parcel-cache'),
+      defaultTargetOptions: {
+        shouldScopeHoist: true,
+        shouldOptimize: false,
+        distDir: path.join(testDir, 'dist'),
+      },
+    });
+
+    let subscription = await b.watch();
+    try {
+      assert.deepEqual(runOutput(await getNextBuild(b)), ['x', 'y']);
+
+      fs.writeFileSync(
+        path.join(testDir, 'barrel.js'),
+        [
+          "export {y as a} from './y';",
+          "export {x as b} from './x';",
+          "export {z} from './z';",
+          "export {w} from './w';",
+        ].join('\n'),
+      );
+
+      assert.deepEqual(runOutput(await getNextBuild(b)), ['y', 'x']);
+    } finally {
+      await subscription.unsubscribe();
+      await workerFarm.end();
+      fs.rmSync(testDir, {recursive: true, force: true});
+    }
   });
 });

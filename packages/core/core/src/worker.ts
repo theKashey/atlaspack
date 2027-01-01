@@ -155,6 +155,14 @@ export async function runPackage(
   let options = loadOptions(optionsRef, workerApi);
   let atlaspackConfig = await loadConfig(configCachePath, options);
 
+  // A worker deserializes its own copy of the graph for each shared reference,
+  // which WriteBundlesRequest creates per run and disposes afterwards, and
+  // only reads it. In the main thread the graph is the live one, which later
+  // builds may mutate.
+  if (WorkerFarm.isWorker()) {
+    bundleGraph.enableReadOnlyCaches();
+  }
+
   let runner = new PackagerRunner({
     config: atlaspackConfig,
     options,
