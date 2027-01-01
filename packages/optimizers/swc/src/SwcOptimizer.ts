@@ -1,5 +1,5 @@
 import nullthrows from 'nullthrows';
-import {transform} from '@swc/core';
+import {minify, type JsMinifyOptions} from '@swc/core';
 import {Optimizer} from '@atlaspack/plugin';
 import {blobToString, stripAnsi} from '@atlaspack/utils';
 import SourceMap from '@atlaspack/source-map';
@@ -27,30 +27,32 @@ export default new Optimizer({
       return {contents, map: originalMap};
     }
 
+    let {compress: userCompress, ...userOptions} = (userConfig ??
+      {}) as JsMinifyOptions;
     let code = await blobToString(contents);
     let result;
     try {
-      result = await transform(code, {
-        jsc: {
-          target: 'es2022',
-          minify: {
-            mangle: true,
-            compress: true,
-            // @ts-expect-error TS2698
-            ...userConfig,
-            toplevel:
-              bundle.env.outputFormat === 'esmodule' ||
-              bundle.env.outputFormat === 'commonjs',
-            module: bundle.env.outputFormat === 'esmodule',
-          },
-        },
-        minify: true,
-        sourceMaps: !!bundle.env.sourceMap,
+      result = await minify(code, {
+        ecma: 2022,
+        mangle: true,
+        ...userOptions,
+        // swc defaults to two compress passes; the second costs ~15-20% of
+        // minify time for a ~0.2% size gain.
+        compress:
+          userCompress === false
+            ? false
+            : {
+                passes: 1,
+                ...(typeof userCompress === 'object' ? userCompress : null),
+              },
+        toplevel:
+          bundle.env.outputFormat === 'esmodule' ||
+          bundle.env.outputFormat === 'commonjs',
+        module: bundle.env.outputFormat === 'esmodule',
+        sourceMap: !!bundle.env.sourceMap,
         // The minified map only extends the packager's map, so the bundle
         // itself is never needed as source content.
         inlineSourcesContent: false,
-        configFile: false,
-        swcrc: false,
       });
     } catch (err: any) {
       // SWC doesn't give us nice error objects, so we need to parse the message.
