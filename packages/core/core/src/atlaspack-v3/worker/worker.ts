@@ -403,7 +403,9 @@ export class AtlaspackWorker {
     if (cachedEnv == null) {
       throw new Error(`Environment not found: ${envKey}`);
     }
-    return cachedEnv;
+    // Plugins can mutate nested environment objects such as `engines`, so each
+    // call gets its own copy rather than the cached object.
+    return structuredClone(cachedEnv);
   }
 
   get options() {

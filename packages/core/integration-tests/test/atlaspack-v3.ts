@@ -528,7 +528,7 @@ describe.v3('AtlaspackV3', function () {
     });
   });
 
-  it('gives Node.js transformers the environment of each target', async () => {
+  it('gives Node.js transformers an unshared environment for each target', async () => {
     const dir = join(__dirname, 'tmp', 'transformer-environments');
     await inputFS.rimraf(dir);
     await inputFS.mkdirp(dir);
@@ -558,7 +558,9 @@ describe.v3('AtlaspackV3', function () {
         module.exports = new Transformer({
           async transform({asset}) {
             let code = await asset.getCode();
-            asset.setCode(code + '\\nexport const envContext = "env:' + asset.env.context + '";');
+            let context = asset.env.engines.mutated ? 'mutated' : asset.env.context;
+            asset.env.engines.mutated = true;
+            asset.setCode(code + '\\nexport const envContext = "env:' + context + '";');
             return [asset];
           }
         });
