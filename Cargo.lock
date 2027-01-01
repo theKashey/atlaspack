@@ -956,6 +956,7 @@ dependencies = [
 name = "atlaspack_swc_runner"
 version = "0.1.0"
 dependencies = [
+ "pretty_assertions",
  "regex",
  "serde_json",
  "sourcemap",

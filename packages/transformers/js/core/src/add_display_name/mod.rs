@@ -166,6 +166,7 @@ mod tests {
         jsx: true,
         ..Default::default()
       })),
+      ..Default::default()
     };
 
     let RunWithTransformationOutput { output_code, .. } =

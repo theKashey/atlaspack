@@ -1,5 +1,5 @@
 use atlaspack_plugin_optimizer_inline_requires::IgnorePattern;
-use atlaspack_swc_runner::runner::run_visit;
+use atlaspack_swc_runner::runner::{RunWithTransformationOptions, run_visit_with_options};
 use napi::{Env, JsObject};
 use napi_derive::napi;
 use swc_core::atoms::Atom;
@@ -9,6 +9,8 @@ pub struct InlineRequiresOptimizerInput {
   pub code: String,
   pub source_maps: bool,
   pub ignore_module_ids: Vec<String>,
+  /// Leave the input code out of the output map's `sourcesContent`
+  pub skip_sources_content: Option<bool>,
 }
 
 #[napi(object)]
@@ -21,7 +23,12 @@ pub struct InlineRequiresOptimizerResult {
 pub fn run_inline_requires_optimizer(
   input: InlineRequiresOptimizerInput,
 ) -> napi::Result<InlineRequiresOptimizerResult> {
-  let result = run_visit(&input.code, |ctx| {
+  let options = RunWithTransformationOptions {
+    code: &input.code,
+    skip_sources_content: input.skip_sources_content.unwrap_or(false),
+    ..RunWithTransformationOptions::default()
+  };
+  let result = run_visit_with_options(options, |ctx| {
     atlaspack_plugin_optimizer_inline_requires::InlineRequiresOptimizer::builder()
       .unresolved_mark(ctx.unresolved_mark)
       .add_ignore_pattern(IgnorePattern::ModuleIdHashSet(

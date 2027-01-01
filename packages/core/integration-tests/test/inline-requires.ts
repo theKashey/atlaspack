@@ -166,6 +166,62 @@ describe('inline requires', () => {
     expect(originalPosition.source).toBe('inline-requires/index.js');
   });
 
+  it('does not inline the optimizer input into the source-map', async () => {
+    await fsFixture(overlayFS, __dirname)`
+        inline-requires
+          dependency/index.js:
+            export function exportedFunction() {
+              return 'dependency';
+            }
+
+          index.js:
+            import {exportedFunction} from './dependency';
+
+            setTimeout(() => {
+              console.log(exportedFunction());
+            }, 5000);
+
+          dependency/package.json:
+            {
+              "sideEffects": false
+            }
+
+          .parcelrc:
+            {
+              "extends": "@atlaspack/config-default",
+              "optimizers": {
+                "*.js": [
+                  "@atlaspack/optimizer-inline-requires",
+                  "@atlaspack/optimizer-swc"
+                ]
+              }
+            }
+    `;
+
+    const bundleGraph = await bundle(
+      path.join(__dirname, 'inline-requires/index.js'),
+      {
+        ...options,
+        inputFS: overlayFS,
+        config: path.join(__dirname, 'inline-requires/.parcelrc'),
+        defaultTargetOptions: {
+          sourceMaps: true,
+        },
+      },
+    );
+    const mainBundle = bundleGraph
+      .getBundles()
+      .find((b) => b.name === 'index.js');
+    if (mainBundle == null) throw new Error('There was no JS bundle');
+    const map = JSON.parse(
+      overlayFS.readFileSync(mainBundle.filePath + '.map', 'utf8'),
+    );
+
+    expect(map.sources).toContain('inline-requires/index.js');
+    const anonIndex = map.sources.indexOf('<anon>');
+    expect(anonIndex === -1 ? null : map.sourcesContent[anonIndex]).toBe(null);
+  });
+
   it('produces valid code', async () => {
     await fsFixture(overlayFS, __dirname)`
         inline-requires

@@ -115,6 +115,7 @@ module.exports = new Optimizer<never, BundleConfig>({
         code: contents.toString(),
         sourceMaps: !!bundle.env.sourceMap,
         ignoreModuleIds: Array.from(bundleConfig.assetPublicIdsWithSideEffects),
+        skipSourcesContent: true,
       });
 
       // @ts-expect-error TS2339

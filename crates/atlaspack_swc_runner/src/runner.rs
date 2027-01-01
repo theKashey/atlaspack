@@ -1,7 +1,7 @@
 use std::string::FromUtf8Error;
 use swc_core::common::comments::SingleThreadedComments;
 use swc_core::common::input::StringInput;
-use swc_core::common::source_map::DefaultSourceMapGenConfig;
+use swc_core::common::source_map::{DefaultSourceMapGenConfig, SourceMapGenConfig};
 use swc_core::common::sync::Lrc;
 use swc_core::common::util::take::Take;
 use swc_core::common::{FileName, GLOBALS, Globals, Mark, SourceMap};
@@ -43,10 +43,20 @@ pub fn run_visit<V: VisitMut>(
   code: &str,
   make_visit: impl FnOnce(RunContext) -> V,
 ) -> Result<RunVisitResult<V>, RunWithTransformationError> {
-  let options = RunWithTransformationOptions {
-    code,
-    ..RunWithTransformationOptions::default()
-  };
+  run_visit_with_options(
+    RunWithTransformationOptions {
+      code,
+      ..RunWithTransformationOptions::default()
+    },
+    make_visit,
+  )
+}
+
+/// Same as `run_visit` but with all of the `RunWithTransformationOptions`
+pub fn run_visit_with_options<V: VisitMut>(
+  options: RunWithTransformationOptions<'_>,
+  make_visit: impl FnOnce(RunContext) -> V,
+) -> Result<RunVisitResult<V>, RunWithTransformationError> {
   let RunWithTransformationOutput {
     output_code,
     transform_result: visitor,
@@ -146,6 +156,23 @@ pub struct RunWithTransformationOutput<R> {
 pub struct RunWithTransformationOptions<'a> {
   pub code: &'a str,
   pub syntax: Option<swc_ecma_parser::Syntax>,
+  /// Leave `code` out of the output map's `sourcesContent`. Use when `code` already has a map
+  /// that the output map will be extended with, so the content would only be a copy of `code`.
+  pub skip_sources_content: bool,
+}
+
+struct RunnerSourceMapConfig {
+  skip_sources_content: bool,
+}
+
+impl SourceMapGenConfig for RunnerSourceMapConfig {
+  fn file_name_to_source(&self, f: &FileName) -> String {
+    DefaultSourceMapGenConfig.file_name_to_source(f)
+  }
+
+  fn inline_sources_content(&self, f: &FileName) -> bool {
+    !self.skip_sources_content && DefaultSourceMapGenConfig.inline_sources_content(f)
+  }
 }
 
 /// Parse code, run resolver over it, then run the `tranform` function with the parsed module
@@ -154,6 +181,7 @@ pub fn run_with_transformation<R>(
   options: RunWithTransformationOptions<'_>,
   transform: impl FnOnce(RunContext, &mut Module) -> R,
 ) -> Result<RunWithTransformationOutput<R>, RunWithTransformationError> {
+  let skip_sources_content = options.skip_sources_content;
   let source_map = Lrc::new(SourceMap::default());
   let source_file = source_map.new_source_file(Lrc::new(FileName::Anon), options.code.to_string());
 
@@ -219,8 +247,13 @@ pub fn run_with_transformation<R>(
       emitter.emit_module(&module)?;
 
       let output_code = String::from_utf8(output_buffer)?;
-      let source_map =
-        source_map.build_source_map(&line_pos_buffer, None, DefaultSourceMapGenConfig);
+      let source_map = source_map.build_source_map(
+        &line_pos_buffer,
+        None,
+        RunnerSourceMapConfig {
+          skip_sources_content,
+        },
+      );
       let mut output_map_buffer = vec![];
 
       source_map.to_writer(&mut output_map_buffer)?;
@@ -236,6 +269,7 @@ pub fn run_with_transformation<R>(
 
 #[cfg(test)]
 mod tests {
+  use pretty_assertions::assert_eq;
   use swc_core::ecma::ast::{Lit, Str};
   use swc_core::ecma::visit::VisitMut;
 
@@ -256,6 +290,39 @@ mod tests {
       output_code,
       r#"console.log("replacement");
 "#
+    );
+  }
+
+  #[test]
+  fn test_skip_sources_content() {
+    struct Noop;
+    impl VisitMut for Noop {}
+
+    let code = "console.log('test!');\n";
+    let source_map_for = |skip_sources_content: bool| {
+      let RunVisitResult { source_map, .. } = run_visit_with_options(
+        RunWithTransformationOptions {
+          code,
+          skip_sources_content,
+          ..RunWithTransformationOptions::default()
+        },
+        |_: RunContext| Noop,
+      )
+      .unwrap();
+      let source_map = swc_core::base::sourcemap::SourceMap::from_slice(&source_map).unwrap();
+      (
+        source_map.get_source(0).map(|s| s.to_string()),
+        source_map.get_source_contents(0).map(|s| s.to_string()),
+        source_map.get_token_count() > 0,
+      )
+    };
+
+    assert_eq!(
+      (source_map_for(false), source_map_for(true)),
+      (
+        (Some(String::from("<anon>")), Some(String::from(code)), true),
+        (Some(String::from("<anon>")), None, true)
+      )
     );
   }
 

@@ -25,4 +25,7 @@ thiserror = { workspace = true }
 swc_ecma_parser = { workspace = true }
 sourcemap = { workspace = true }
 
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+
 #atlaspack-js-swc-core = { path = "../../packages/transformers/js/core" }
